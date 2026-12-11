@@ -1,0 +1,201 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\MonitorEvent;
+use App\Models\MonitorProduct;
+use App\Models\MonitorSample;
+use App\Models\MonitorTenant;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
+use Throwable;
+
+class MonitorMetricsService
+{
+    /** @return Collection<int, MonitorProduct> */
+    public function products(): Collection
+    {
+        return MonitorProduct::query()->with(['samples' => fn ($query) => $query->latest('recorded_at')->limit(1), 'tenants'])->orderBy('name')->get();
+    }
+
+    /** @return array<string, mixed> */
+    public function dashboard(): array
+    {
+        if (config('monitor.mode') !== 'simulator' || ! app()->environment(['local', 'testing'])) {
+            return $this->liveDashboard();
+        }
+
+        $tenants = MonitorTenant::query()->with(['product:id,name,slug', 'events' => fn ($query) => $query->latest('occurred_at')->limit(1)])->get()
+            ->map(function (MonitorTenant $tenant): array {
+                $status = $tenant->blocked_attempts > 0 && $tenant->connection_limit !== null && $tenant->active_connections >= $tenant->connection_limit
+                    ? 'blocked'
+                    : ($tenant->connection_limit !== null && $tenant->active_connections >= $tenant->connection_limit ? 'limit' : 'normal');
+
+                return [
+                    'id' => $tenant->id,
+                    'name' => $tenant->name,
+                    'product' => $tenant->product->only(['name', 'slug']),
+                    'active_connections' => $tenant->active_connections,
+                    'connection_limit' => $tenant->connection_limit,
+                    'blocked_attempts' => $tenant->blocked_attempts,
+                    'status' => $status,
+                    'last_updated_at' => ($tenant->events->first()?->occurred_at ?? $tenant->updated_at),
+                ];
+            })
+            ->sortByDesc(fn (array $tenant): bool => $tenant['status'] === 'blocked')
+            ->values();
+        $activeConnections = $tenants->sum('active_connections');
+
+        return [
+            'dashboard' => [
+                'indicators' => [
+                    'tenants' => $tenants->count(),
+                    'active_connections' => $activeConnections,
+                    'at_limit' => $tenants->whereIn('status', ['limit', 'blocked'])->count(),
+                    'blocked_attempts' => $tenants->sum('blocked_attempts'),
+                ],
+                'tenants' => $tenants,
+                'connection_history' => collect(range(6, 0))->map(fn (int $daysAgo): array => [
+                    'label' => now()->subDays($daysAgo)->translatedFormat('D'),
+                    'connections' => max(0, $activeConnections - ($daysAgo * 2)),
+                ])->values(),
+            ],
+            'canSimulate' => app()->environment(['local', 'testing']) && config('monitor.mode') === 'simulator',
+            'source' => 'Simulador de desenvolvimento',
+            'fetchedAt' => now()->toIso8601String(),
+            'pollSeconds' => (int) config('monitor.poll_seconds'),
+        ];
+    }
+
+    /** @return array<string, mixed> */
+    private function liveDashboard(): array
+    {
+        $url = rtrim((string) config('monitor.vetorleads_url'), '/');
+        $token = (string) config('monitor.vetorleads_token');
+
+        try {
+            if ($url === '' || $token === '') {
+                throw new \RuntimeException('Integração não configurada.');
+            }
+
+            $tenants = collect();
+            $page = 1;
+            do {
+                $response = Http::withToken($token)->timeout(5)->get($url.'/api/internal/v1/monitor/connections', ['page' => $page, 'per_page' => 100])->throw()->json();
+                if (! is_array($response) || ! is_array($response['data'] ?? null) || ! is_array($response['meta'] ?? null)) {
+                    throw new \RuntimeException('Resposta inválida do provedor.');
+                }
+                $tenants = $tenants->concat($response['data']);
+                $lastPage = (int) ($response['meta']['last_page'] ?? 0);
+                if ($lastPage < $page || $lastPage > 1000) {
+                    throw new \RuntimeException('Paginação inválida do provedor.');
+                }
+                $page++;
+            } while ($page <= $lastPage);
+
+            $rows = $tenants->map(function (array $tenant): array {
+                $active = (int) $tenant['active_connections'];
+                $limit = $tenant['connection_limit'] === null ? null : (int) $tenant['connection_limit'];
+                $blocked = (int) $tenant['blocked_attempts'];
+                $status = $tenant['status'] === 'stale' ? 'stale' : ($blocked > 0 && $limit !== null && $active >= $limit ? 'blocked' : ($limit !== null && $active >= $limit ? 'limit' : 'normal'));
+
+                return [
+                    'id' => (string) $tenant['tenant_id'],
+                    'name' => (string) $tenant['display_name'],
+                    'product' => ['name' => 'VetorLeads', 'slug' => 'vetorleads'],
+                    'active_connections' => $active,
+                    'connection_limit' => $limit,
+                    'blocked_attempts' => $blocked,
+                    'status' => $status,
+                    'last_updated_at' => (string) $tenant['last_updated_at'],
+                ];
+            })->sortByDesc(fn (array $tenant): bool => $tenant['status'] === 'blocked')->values();
+
+            $result = [
+                'dashboard' => [
+                    'indicators' => [
+                        'tenants' => $rows->count(),
+                        'active_connections' => $rows->sum('active_connections'),
+                        'at_limit' => $rows->whereIn('status', ['limit', 'blocked'])->count(),
+                        'blocked_attempts' => $rows->sum('blocked_attempts'),
+                    ],
+                    'tenants' => $rows->all(),
+                    'connection_history' => [],
+                ],
+                'canSimulate' => false,
+                'source' => 'VetorLeads · API interna',
+                'fetchedAt' => now()->utc()->toIso8601String(),
+                'pollSeconds' => (int) config('monitor.poll_seconds'),
+            ];
+            Cache::put('monitor:vetorleads:last-dashboard', $result, now()->addDay());
+
+            return $result;
+        } catch (Throwable) {
+            $previous = Cache::get('monitor:vetorleads:last-dashboard');
+            if (is_array($previous) && is_array($previous['dashboard']['tenants'] ?? null)) {
+                $previous['dashboard']['tenants'] = array_map(fn (array $tenant): array => [...$tenant, 'status' => 'unavailable'], $previous['dashboard']['tenants']);
+                $previous['source'] = 'VetorLeads · integração indisponível';
+
+                return $previous;
+            }
+
+            return [
+                'dashboard' => ['indicators' => ['tenants' => 0, 'active_connections' => 0, 'at_limit' => 0, 'blocked_attempts' => 0], 'tenants' => [], 'connection_history' => []],
+                'canSimulate' => false,
+                'source' => 'VetorLeads · integração indisponível; nenhuma amostra anterior',
+                'fetchedAt' => null,
+                'pollSeconds' => (int) config('monitor.poll_seconds'),
+            ];
+        }
+    }
+
+    /** @return array<string, mixed> */
+    public function product(MonitorProduct $product): array
+    {
+        $product->load(['samples' => fn ($query) => $query->latest('recorded_at')->limit(12), 'tenants.events' => fn ($query) => $query->latest('occurred_at')->limit(8)]);
+
+        return ['product' => $product, 'latestSample' => $product->samples->first(), 'events' => $product->events()->latest('occurred_at')->limit(12)->get()];
+    }
+
+    public function recordSample(MonitorProduct $product): MonitorSample
+    {
+        $sample = $product->samples()->create([
+            'health' => 'healthy', 'response_time_ms' => fake()->numberBetween(85, 220), 'error_count' => 0,
+            'queue_size' => fake()->numberBetween(0, 4), 'scheduler_healthy' => true, 'cpu_percent' => fake()->numberBetween(22, 48),
+            'ram_percent' => fake()->numberBetween(38, 61), 'disk_total_mb' => 81920, 'disk_free_mb' => fake()->numberBetween(38100, 42800),
+            'database_size_mb' => fake()->numberBetween(180, 1200), 'recorded_at' => now(),
+        ]);
+        $this->event($product, null, 'sample_received', 'Nova amostra de telemetria recebida.');
+
+        return $sample;
+    }
+
+    public function blockedAttempt(MonitorProduct $product): void
+    {
+        $tenant = $product->tenants()->whereNotNull('connection_limit')->orderByDesc('active_connections')->firstOrFail();
+        $tenant->update(['active_connections' => $tenant->connection_limit]);
+        $tenant->increment('blocked_attempts');
+        $this->event($product, $tenant, 'connection_blocked', 'Tentativa de conexão bloqueada: limite atingido.');
+    }
+
+    public function connectSession(MonitorProduct $product): void
+    {
+        $tenant = $product->tenants()->whereNotNull('connection_limit')->orderByDesc('active_connections')->firstOrFail();
+        $connections = min($tenant->connection_limit, $tenant->active_connections + 1);
+        $tenant->update(['active_connections' => $connections, 'peak_connections' => max($tenant->peak_connections, $connections)]);
+        $this->event($product, $tenant, 'session_connected', 'Sessão simulada conectada.');
+    }
+
+    public function releaseConnection(MonitorProduct $product): void
+    {
+        $tenant = $product->tenants()->whereNotNull('connection_limit')->orderByDesc('active_connections')->firstOrFail();
+        $tenant->update(['active_connections' => max(0, $tenant->active_connections - 1)]);
+        $this->event($product, $tenant, 'connection_released', 'Vaga liberada; alerta de limite encerrado.');
+    }
+
+    private function event(MonitorProduct $product, ?MonitorTenant $tenant, string $type, string $message): void
+    {
+        MonitorEvent::query()->create(['monitor_product_id' => $product->id, 'monitor_tenant_id' => $tenant?->id, 'type' => $type, 'message' => $message, 'occurred_at' => now()]);
+    }
+}
