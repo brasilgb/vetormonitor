@@ -10,7 +10,7 @@ const navigation = [
 export function MonitorShell({ children, poll = true, pollSeconds = 30, liveMode = false }: { children: React.ReactNode; poll?: boolean; pollSeconds?: number; liveMode?: boolean }) {
     useEffect(() => {
         if (!poll) return;
-        const timer = window.setInterval(() => router.reload({ only: ['dashboard', 'products', 'product', 'latestSample', 'events', 'source', 'fetchedAt'] }), pollSeconds * 1000);
+        const timer = window.setInterval(() => router.reload({ only: ['dashboard', 'products', 'product', 'latestSample', 'events', 'source', 'sources', 'fetchedAt'] }), pollSeconds * 1000);
         return () => window.clearInterval(timer);
     }, [poll, pollSeconds]);
 

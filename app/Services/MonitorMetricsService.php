@@ -65,28 +65,83 @@ class MonitorMetricsService
             'source' => 'Simulador de desenvolvimento',
             'fetchedAt' => now()->toIso8601String(),
             'pollSeconds' => (int) config('monitor.poll_seconds'),
+            'sources' => [],
         ];
     }
 
     /** @return array<string, mixed> */
     private function liveDashboard(): array
     {
-        $url = rtrim((string) config('monitor.vetorleads_url'), '/');
-        $token = (string) config('monitor.vetorleads_token');
+        $rows = collect();
+        $sources = [];
+
+        foreach (config('monitor.providers') as $slug => $provider) {
+            $snapshot = $this->providerSnapshot($slug, $provider);
+            $rows = $rows->concat($snapshot['rows']);
+            $sources[] = $snapshot['source'];
+        }
+
+        $rows = $rows->sortByDesc(fn (array $tenant): bool => $tenant['status'] === 'blocked')->values();
+
+        return [
+            'dashboard' => [
+                'indicators' => [
+                    'tenants' => $rows->count(),
+                    'active_connections' => $rows->sum('active_connections'),
+                    'at_limit' => $rows->whereIn('status', ['limit', 'blocked'])->count(),
+                    'blocked_attempts' => $rows->sum('blocked_attempts'),
+                ],
+                'tenants' => $rows->all(),
+                'connection_history' => [],
+            ],
+            'canSimulate' => false,
+            'source' => 'APIs internas',
+            'sources' => $sources,
+            'fetchedAt' => now()->utc()->toIso8601String(),
+            'pollSeconds' => (int) config('monitor.poll_seconds'),
+        ];
+    }
+
+    /** @param array{name: string, url: ?string, token: ?string} $provider
+     * @return array{rows: array<int, array<string, mixed>>, source: array<string, mixed>}
+     */
+    private function providerSnapshot(string $slug, array $provider): array
+    {
+        $cacheKey = 'monitor:connections:'.$slug;
 
         try {
+            $url = rtrim((string) $provider['url'], '/');
+            $token = (string) $provider['token'];
             if ($url === '' || $token === '') {
                 throw new \RuntimeException('Integração não configurada.');
             }
 
-            $tenants = collect();
+            $rows = [];
             $page = 1;
             do {
                 $response = Http::withToken($token)->timeout(5)->get($url.'/api/internal/v1/monitor/connections', ['page' => $page, 'per_page' => 100])->throw()->json();
                 if (! is_array($response) || ! is_array($response['data'] ?? null) || ! is_array($response['meta'] ?? null)) {
                     throw new \RuntimeException('Resposta inválida do provedor.');
                 }
-                $tenants = $tenants->concat($response['data']);
+                foreach ($response['data'] as $tenant) {
+                    if (! is_array($tenant) || ! isset($tenant['tenant_id'], $tenant['display_name'], $tenant['active_connections'], $tenant['blocked_attempts'], $tenant['last_updated_at']) || ! array_key_exists('connection_limit', $tenant)) {
+                        throw new \RuntimeException('Tenant inválido do provedor.');
+                    }
+                    $active = (int) $tenant['active_connections'];
+                    $limit = $tenant['connection_limit'] === null ? null : (int) $tenant['connection_limit'];
+                    $blocked = (int) $tenant['blocked_attempts'];
+                    $status = $tenant['status'] === 'stale' ? 'stale' : ($blocked > 0 && $limit !== null && $active >= $limit ? 'blocked' : ($limit !== null && $active >= $limit ? 'limit' : 'normal'));
+                    $rows[] = [
+                        'id' => $slug.':'.$tenant['tenant_id'],
+                        'name' => (string) $tenant['display_name'],
+                        'product' => ['name' => $provider['name'], 'slug' => $slug],
+                        'active_connections' => $active,
+                        'connection_limit' => $limit,
+                        'blocked_attempts' => $blocked,
+                        'status' => $status,
+                        'last_updated_at' => (string) $tenant['last_updated_at'],
+                    ];
+                }
                 $lastPage = (int) ($response['meta']['last_page'] ?? 0);
                 if ($lastPage < $page || $lastPage > 1000) {
                     throw new \RuntimeException('Paginação inválida do provedor.');
@@ -94,58 +149,17 @@ class MonitorMetricsService
                 $page++;
             } while ($page <= $lastPage);
 
-            $rows = $tenants->map(function (array $tenant): array {
-                $active = (int) $tenant['active_connections'];
-                $limit = $tenant['connection_limit'] === null ? null : (int) $tenant['connection_limit'];
-                $blocked = (int) $tenant['blocked_attempts'];
-                $status = $tenant['status'] === 'stale' ? 'stale' : ($blocked > 0 && $limit !== null && $active >= $limit ? 'blocked' : ($limit !== null && $active >= $limit ? 'limit' : 'normal'));
+            $fetchedAt = now()->utc()->toIso8601String();
+            Cache::put($cacheKey, ['rows' => $rows, 'fetched_at' => $fetchedAt], now()->addDay());
 
-                return [
-                    'id' => (string) $tenant['tenant_id'],
-                    'name' => (string) $tenant['display_name'],
-                    'product' => ['name' => 'VetorLeads', 'slug' => 'vetorleads'],
-                    'active_connections' => $active,
-                    'connection_limit' => $limit,
-                    'blocked_attempts' => $blocked,
-                    'status' => $status,
-                    'last_updated_at' => (string) $tenant['last_updated_at'],
-                ];
-            })->sortByDesc(fn (array $tenant): bool => $tenant['status'] === 'blocked')->values();
-
-            $result = [
-                'dashboard' => [
-                    'indicators' => [
-                        'tenants' => $rows->count(),
-                        'active_connections' => $rows->sum('active_connections'),
-                        'at_limit' => $rows->whereIn('status', ['limit', 'blocked'])->count(),
-                        'blocked_attempts' => $rows->sum('blocked_attempts'),
-                    ],
-                    'tenants' => $rows->all(),
-                    'connection_history' => [],
-                ],
-                'canSimulate' => false,
-                'source' => 'VetorLeads · API interna',
-                'fetchedAt' => now()->utc()->toIso8601String(),
-                'pollSeconds' => (int) config('monitor.poll_seconds'),
-            ];
-            Cache::put('monitor:vetorleads:last-dashboard', $result, now()->addDay());
-
-            return $result;
+            return ['rows' => $rows, 'source' => ['product' => $provider['name'], 'status' => 'available', 'last_success_at' => $fetchedAt]];
         } catch (Throwable) {
-            $previous = Cache::get('monitor:vetorleads:last-dashboard');
-            if (is_array($previous) && is_array($previous['dashboard']['tenants'] ?? null)) {
-                $previous['dashboard']['tenants'] = array_map(fn (array $tenant): array => [...$tenant, 'status' => 'unavailable'], $previous['dashboard']['tenants']);
-                $previous['source'] = 'VetorLeads · integração indisponível';
-
-                return $previous;
-            }
+            $previous = Cache::get($cacheKey);
+            $lastRows = is_array($previous['rows'] ?? null) ? $previous['rows'] : [];
 
             return [
-                'dashboard' => ['indicators' => ['tenants' => 0, 'active_connections' => 0, 'at_limit' => 0, 'blocked_attempts' => 0], 'tenants' => [], 'connection_history' => []],
-                'canSimulate' => false,
-                'source' => 'VetorLeads · integração indisponível; nenhuma amostra anterior',
-                'fetchedAt' => null,
-                'pollSeconds' => (int) config('monitor.poll_seconds'),
+                'rows' => array_map(fn (array $tenant): array => [...$tenant, 'status' => 'unavailable'], $lastRows),
+                'source' => ['product' => $provider['name'], 'status' => 'unavailable', 'last_success_at' => $previous['fetched_at'] ?? null],
             ];
         }
     }

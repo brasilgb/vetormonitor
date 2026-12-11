@@ -39,26 +39,53 @@ test('the simulator demonstrates the connection limit sequence', function () {
     expect($tenant->refresh())->active_connections->toBe(9);
 });
 
-test('live dashboard keeps the last metrics when VetorLeads is unavailable', function () {
-    config(['monitor.mode' => 'live', 'monitor.vetorleads_url' => 'https://leads.example.test', 'monitor.vetorleads_token' => 'test-token']);
-    Http::fakeSequence()->push([
+test('live dashboard isolates tenants and preserves each provider independently', function () {
+    config([
+        'monitor.mode' => 'live',
+        'monitor.providers.vetorleads' => ['name' => 'VetorLeads', 'url' => 'https://leads.example.test', 'token' => 'leads-token'],
+        'monitor.providers.vetoros' => ['name' => 'VetorOS', 'url' => 'https://os.example.test', 'token' => 'os-token'],
+    ]);
+    $leads = [
         'data' => [[
             'tenant_id' => '7', 'display_name' => 'Empresa teste', 'active_connections' => 1,
             'connection_limit' => 1, 'blocked_attempts' => 1, 'status' => 'limit',
             'last_updated_at' => '2026-12-11T12:00:00+00:00',
         ]],
         'meta' => ['current_page' => 1, 'last_page' => 1, 'total' => 1],
-    ])->pushStatus(503);
+    ];
+    $os = [
+        'data' => [[
+            'tenant_id' => '7', 'display_name' => 'Oficina teste', 'active_connections' => 1,
+            'connection_limit' => 1, 'blocked_attempts' => 0, 'status' => 'limit',
+            'last_updated_at' => '2026-12-11T12:00:00+00:00',
+        ]],
+        'meta' => ['current_page' => 1, 'last_page' => 1, 'total' => 1],
+    ];
+    Http::fake([
+        'leads.example.test/*' => Http::sequence()->push($leads)->pushStatus(503)->push($leads),
+        'os.example.test/*' => Http::sequence()->push($os)->push($os)->pushStatus(503),
+    ]);
 
     $first = app(MonitorMetricsService::class)->dashboard();
-    expect($first['dashboard']['indicators']['active_connections'])->toBe(1)
+    expect($first['dashboard']['indicators']['active_connections'])->toBe(2)
         ->and($first['dashboard']['tenants'][0]['status'])->toBe('blocked')
+        ->and(collect($first['dashboard']['tenants'])->pluck('id')->all())->toBe(['vetorleads:7', 'vetoros:7'])
         ->and($first['dashboard']['connection_history'])->toBe([]);
 
     $second = app(MonitorMetricsService::class)->dashboard();
-    expect($second['dashboard']['indicators']['active_connections'])->toBe(1)
+    expect($second['dashboard']['indicators']['active_connections'])->toBe(2)
         ->and($second['dashboard']['tenants'][0]['status'])->toBe('unavailable')
-        ->and($second['source'])->toContain('indisponível');
+        ->and($second['dashboard']['tenants'][1]['status'])->toBe('limit')
+        ->and($second['sources'][0]['status'])->toBe('unavailable')
+        ->and($second['sources'][1]['status'])->toBe('available')
+        ->and($second['sources'][0]['last_success_at'])->toBe($first['sources'][0]['last_success_at']);
+
+    $third = app(MonitorMetricsService::class)->dashboard();
+    expect($third['dashboard']['indicators']['active_connections'])->toBe(2)
+        ->and($third['dashboard']['tenants'][0]['status'])->toBe('blocked')
+        ->and($third['dashboard']['tenants'][1]['status'])->toBe('unavailable')
+        ->and($third['sources'][0]['status'])->toBe('available')
+        ->and($third['sources'][1]['status'])->toBe('unavailable');
 
     $product = MonitorProduct::factory()->create();
     $this->actingAs(User::factory()->internal()->create())->post(route('monitor.simulate', $product), ['action' => 'blocked'])->assertNotFound();
