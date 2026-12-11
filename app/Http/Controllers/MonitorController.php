@@ -21,7 +21,13 @@ class MonitorController extends Controller
 
     public function products(): Response
     {
-        abort_unless(config('monitor.mode') === 'simulator' && app()->environment(['local', 'testing']), 404);
+        if (config('monitor.mode') !== 'simulator' || ! app()->environment(['local', 'testing'])) {
+            return Inertia::render('monitor/products', [
+                'products' => $this->metrics->liveProducts(),
+                'fetchedAt' => now()->utc()->toIso8601String(),
+                'pollSeconds' => (int) config('monitor.poll_seconds'),
+            ]);
+        }
 
         return Inertia::render('monitor/overview', ['products' => $this->metrics->products(), 'showAllProducts' => true]);
     }

@@ -102,24 +102,99 @@ class MonitorMetricsService
         ];
     }
 
+    /**
+     * Visão Produtos em modo live: exatamente os produtos de monitor.products, cada um coletado de forma
+     * independente. VetorOS e VetorLeads vêm da API de conexões WhatsApp; os demais, do health check.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function liveProducts(): array
+    {
+        $providers = (array) config('monitor.providers');
+        $healthChecks = (array) config('monitor.health_checks');
+
+        return collect((array) config('monitor.products'))
+            ->map(function (string $slug) use ($providers, $healthChecks): ?array {
+                if (isset($providers[$slug])) {
+                    $snapshot = $this->providerSnapshot($slug, $providers[$slug]);
+                    $rows = collect($snapshot['rows']);
+
+                    return [
+                        ...$snapshot['source'],
+                        'slug' => $slug,
+                        'kind' => 'whatsapp',
+                        'whatsapp' => $snapshot['source']['last_success_at'] === null ? null : [
+                            'tenants' => $rows->count(),
+                            'active_connections' => $rows->sum('active_connections'),
+                            'at_limit' => $rows->filter(fn (array $row): bool => $row['connection_limit'] !== null && $row['active_connections'] >= $row['connection_limit'])->count(),
+                            'blocked_attempts' => $rows->sum('blocked_attempts'),
+                        ],
+                    ];
+                }
+
+                if (isset($healthChecks[$slug])) {
+                    return [...$this->healthSnapshot($slug, $healthChecks[$slug]), 'slug' => $slug, 'kind' => 'health', 'whatsapp' => null];
+                }
+
+                return null;
+            })
+            ->filter()
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Health check do Laravel (GET /up) pela rede interna. Falha de um produto não afeta os demais;
+     * a última amostra bem-sucedida fica em cache e continua exibida.
+     *
+     * @param  array{name: string, url: ?string}  $check
+     * @return array<string, mixed>
+     */
+    private function healthSnapshot(string $slug, array $check): array
+    {
+        $cacheKey = 'monitor:health:'.$slug;
+        $url = rtrim((string) ($check['url'] ?? ''), '/');
+        $checkedAt = now()->utc()->toIso8601String();
+
+        if ($url === '') {
+            return ['product' => $check['name'], 'status' => 'not_configured', 'response_time_ms' => null, 'last_success_at' => null, 'checked_at' => $checkedAt];
+        }
+
+        try {
+            $started = hrtime(true);
+            Http::timeout(5)->connectTimeout(3)->get($url.'/up')->throw();
+            $responseTime = (int) round((hrtime(true) - $started) / 1_000_000);
+            $sample = ['response_time_ms' => $responseTime, 'fetched_at' => now()->utc()->toIso8601String()];
+            Cache::put($cacheKey, $sample, now()->addDay());
+
+            return ['product' => $check['name'], 'status' => 'available', 'response_time_ms' => $responseTime, 'last_success_at' => $sample['fetched_at'], 'checked_at' => $checkedAt];
+        } catch (Throwable) {
+            $previous = Cache::get($cacheKey);
+
+            return ['product' => $check['name'], 'status' => 'unavailable', 'response_time_ms' => $previous['response_time_ms'] ?? null, 'last_success_at' => $previous['fetched_at'] ?? null, 'checked_at' => $checkedAt];
+        }
+    }
+
     /** @param array{name: string, url: ?string, token: ?string} $provider
      * @return array{rows: array<int, array<string, mixed>>, source: array<string, mixed>}
      */
     private function providerSnapshot(string $slug, array $provider): array
     {
         $cacheKey = 'monitor:connections:'.$slug;
+        $checkedAt = now()->utc()->toIso8601String();
+        $url = rtrim((string) ($provider['url'] ?? ''), '/');
+        $token = (string) ($provider['token'] ?? '');
+
+        if ($url === '' || $token === '') {
+            return ['rows' => [], 'source' => ['product' => $provider['name'], 'status' => 'not_configured', 'response_time_ms' => null, 'last_success_at' => null, 'checked_at' => $checkedAt]];
+        }
 
         try {
-            $url = rtrim((string) $provider['url'], '/');
-            $token = (string) $provider['token'];
-            if ($url === '' || $token === '') {
-                throw new \RuntimeException('Integração não configurada.');
-            }
-
+            $started = hrtime(true);
             $rows = [];
             $page = 1;
             do {
-                $response = Http::withToken($token)->timeout(5)->get($url.'/api/internal/v1/monitor/connections', ['page' => $page, 'per_page' => 100])->throw()->json();
+                $response = Http::withToken($token)->timeout(5)->connectTimeout(3)->get($url.'/api/internal/v1/monitor/connections', ['page' => $page, 'per_page' => 100])->throw()->json();
                 if (! is_array($response) || ! is_array($response['data'] ?? null) || ! is_array($response['meta'] ?? null)) {
                     throw new \RuntimeException('Resposta inválida do provedor.');
                 }
@@ -149,17 +224,18 @@ class MonitorMetricsService
                 $page++;
             } while ($page <= $lastPage);
 
+            $responseTime = (int) round((hrtime(true) - $started) / 1_000_000);
             $fetchedAt = now()->utc()->toIso8601String();
-            Cache::put($cacheKey, ['rows' => $rows, 'fetched_at' => $fetchedAt], now()->addDay());
+            Cache::put($cacheKey, ['rows' => $rows, 'fetched_at' => $fetchedAt, 'response_time_ms' => $responseTime], now()->addDay());
 
-            return ['rows' => $rows, 'source' => ['product' => $provider['name'], 'status' => 'available', 'last_success_at' => $fetchedAt]];
+            return ['rows' => $rows, 'source' => ['product' => $provider['name'], 'status' => 'available', 'response_time_ms' => $responseTime, 'last_success_at' => $fetchedAt, 'checked_at' => $checkedAt]];
         } catch (Throwable) {
             $previous = Cache::get($cacheKey);
             $lastRows = is_array($previous['rows'] ?? null) ? $previous['rows'] : [];
 
             return [
                 'rows' => array_map(fn (array $tenant): array => [...$tenant, 'status' => 'unavailable'], $lastRows),
-                'source' => ['product' => $provider['name'], 'status' => 'unavailable', 'last_success_at' => $previous['fetched_at'] ?? null],
+                'source' => ['product' => $provider['name'], 'status' => 'unavailable', 'response_time_ms' => $previous['response_time_ms'] ?? null, 'last_success_at' => $previous['fetched_at'] ?? null, 'checked_at' => $checkedAt],
             ];
         }
     }

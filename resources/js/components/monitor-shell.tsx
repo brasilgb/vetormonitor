@@ -19,7 +19,7 @@ export function MonitorShell({ children, poll = true, pollSeconds = 30, liveMode
             <div><div className="flex items-center gap-2 text-primary"><Activity className="size-5" /><span className="font-semibold">Monitor ABrasil</span></div><p className="text-sm text-muted-foreground">Central interna · atualização a cada {pollSeconds} segundos</p></div>
             <Button variant="outline" size="sm" onClick={() => router.reload()}><RefreshCw /> Atualizar agora</Button>
         </header>
-        <nav className="grid grid-cols-2 gap-2 sm:flex" aria-label="Navegação do monitor">{(liveMode ? navigation.slice(0, 1) : navigation).map(([label, href, Icon]) => <Button key={href} variant="ghost" className="justify-start" asChild><Link href={href}><Icon />{label}</Link></Button>)}</nav>
+        <nav className="grid grid-cols-2 gap-2 sm:flex" aria-label="Navegação do monitor">{(liveMode ? navigation.slice(0, 2) : navigation).map(([label, href, Icon]) => <Button key={href} variant="ghost" className="justify-start" asChild><Link href={href}><Icon />{label}</Link></Button>)}</nav>
         <main>{children}</main>
     </div>;
 }
