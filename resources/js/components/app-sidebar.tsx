@@ -1,5 +1,5 @@
-import { Link } from '@inertiajs/react';
-import { Bell, LayoutGrid, Server } from 'lucide-react';
+import { Link, usePage } from '@inertiajs/react';
+import { Bell, Boxes, LayoutGrid, Server } from 'lucide-react';
 import AppLogo from '@/components/app-logo';
 import { NavMain } from '@/components/nav-main';
 import {
@@ -12,17 +12,24 @@ import {
 } from '@/components/ui/sidebar';
 import type { NavItem } from '@/types';
 
-const mainNavItems: NavItem[] = [
-    {
-        title: 'Visão geral',
-        href: '/monitor',
-        icon: LayoutGrid,
-    },
-    { title: 'Infraestrutura', href: '/monitor/infrastructure', icon: Server },
-    { title: 'Alertas', href: '/monitor/alerts', icon: Bell },
-];
-
 export function AppSidebar() {
+    const { activeAlerts } = usePage().props;
+    const mainNavItems: NavItem[] = [
+        { title: 'Visão geral', href: '/monitor', icon: LayoutGrid },
+        { title: 'Produtos', href: '/monitor/products', icon: Boxes },
+        {
+            title: 'Infraestrutura',
+            href: '/monitor/infrastructure',
+            icon: Server,
+        },
+        {
+            title: 'Alertas',
+            href: '/monitor/alerts',
+            icon: Bell,
+            badge: activeAlerts,
+        },
+    ];
+
     return (
         <Sidebar collapsible="icon" variant="inset">
             <SidebarHeader>

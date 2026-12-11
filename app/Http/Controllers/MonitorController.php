@@ -5,31 +5,43 @@ namespace App\Http\Controllers;
 use App\Http\Requests\SimulateTelemetryRequest;
 use App\Models\MonitorProduct;
 use App\Models\MonitorTenant;
+use App\Services\MonitorDashboard;
 use App\Services\MonitorMetricsService;
 use Illuminate\Http\RedirectResponse;
+use Illuminate\Support\Arr;
 use Inertia\Inertia;
 use Inertia\Response;
 
 class MonitorController extends Controller
 {
-    public function __construct(private MonitorMetricsService $metrics) {}
+    public function __construct(private MonitorMetricsService $metrics, private MonitorDashboard $panel) {}
+
+    private function simulator(): bool
+    {
+        return config('monitor.mode') === 'simulator' && app()->environment(['local', 'testing']);
+    }
 
     public function overview(): Response
     {
-        return Inertia::render('monitor/overview', $this->metrics->dashboard());
+        if ($this->simulator()) {
+            return Inertia::render('monitor/simulator', $this->metrics->dashboard());
+        }
+
+        return Inertia::render('monitor/overview', [...$this->panel->overview(), 'pollSeconds' => (int) config('monitor.poll_seconds')]);
     }
 
     public function products(): Response
     {
-        if (config('monitor.mode') !== 'simulator' || ! app()->environment(['local', 'testing'])) {
+        if (! $this->simulator()) {
             return Inertia::render('monitor/products', [
                 'products' => $this->metrics->liveProducts(),
+                'history' => collect($this->panel->services())->keyBy('slug')->map(fn (array $service): array => Arr::only($service, ['uptime_24h', 'uptime_7d', 'p95_24h', 'bars']))->all(),
                 'fetchedAt' => now()->utc()->toIso8601String(),
                 'pollSeconds' => (int) config('monitor.poll_seconds'),
             ]);
         }
 
-        return Inertia::render('monitor/overview', ['products' => $this->metrics->products(), 'showAllProducts' => true]);
+        return Inertia::render('monitor/simulator', $this->metrics->dashboard());
     }
 
     public function product(MonitorProduct $product): Response
@@ -53,18 +65,12 @@ class MonitorController extends Controller
 
     public function infrastructure(): Response
     {
-        abort_unless(config('monitor.mode') === 'simulator' && app()->environment(['local', 'testing']), 404);
-
-        return Inertia::render('monitor/infrastructure', ['products' => $this->metrics->products()]);
+        return Inertia::render('monitor/infrastructure', [...$this->panel->infrastructure(), 'pollSeconds' => (int) config('monitor.poll_seconds')]);
     }
 
     public function alerts(): Response
     {
-        abort_unless(config('monitor.mode') === 'simulator' && app()->environment(['local', 'testing']), 404);
-
-        return Inertia::render('monitor/alerts', ['events' => MonitorTenant::query()
-            ->with(['product', 'events' => fn ($query) => $query->where('type', 'connection_blocked')->latest('occurred_at')->limit(1)])
-            ->whereNotNull('connection_limit')->whereColumn('active_connections', '>=', 'connection_limit')->where('blocked_attempts', '>', 0)->get()]);
+        return Inertia::render('monitor/alerts', [...$this->panel->alerts(), 'pollSeconds' => (int) config('monitor.poll_seconds')]);
     }
 
     public function simulate(SimulateTelemetryRequest $request, MonitorProduct $product): RedirectResponse

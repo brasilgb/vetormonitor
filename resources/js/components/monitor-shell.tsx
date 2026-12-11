@@ -1,25 +1,119 @@
-import { Link, router } from '@inertiajs/react';
-import { Activity, Bell, Boxes, Gauge, RefreshCw, Server } from 'lucide-react';
-import { useEffect } from 'react';
+import { router } from '@inertiajs/react';
+import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { formatRelative } from '@/components/monitor/format';
 import { Button } from '@/components/ui/button';
 
-const navigation = [
-    ['Visão geral', '/monitor', Gauge], ['Produtos', '/monitor/products', Boxes], ['Infraestrutura', '/monitor/infrastructure', Server], ['Alertas', '/monitor/alerts', Bell],
-] as const;
+type Collector = { last_run_at: string | null; stale: boolean };
 
-export function MonitorShell({ children, poll = true, pollSeconds = 30, liveMode = false }: { children: React.ReactNode; poll?: boolean; pollSeconds?: number; liveMode?: boolean }) {
+/**
+ * Moldura das telas do monitor: título, frescor dos dados, atualização manual e automática,
+ * e o aviso de coletor parado (sem ele, números antigos parecem atuais).
+ */
+export function MonitorShell({
+    title,
+    description,
+    children,
+    poll = true,
+    pollSeconds = 30,
+    collector,
+    updatedAt,
+}: {
+    title?: string;
+    description?: string;
+    children: React.ReactNode;
+    poll?: boolean;
+    pollSeconds?: number;
+    liveMode?: boolean;
+    collector?: Collector;
+    updatedAt?: string | null;
+}) {
+    const [, tick] = useState(0);
+    const [refreshing, setRefreshing] = useState(false);
+
     useEffect(() => {
         if (!poll) return;
-        const timer = window.setInterval(() => router.reload({ only: ['dashboard', 'products', 'product', 'latestSample', 'events', 'source', 'sources', 'fetchedAt'] }), pollSeconds * 1000);
+        const timer = window.setInterval(
+            () => router.reload(),
+            pollSeconds * 1000,
+        );
         return () => window.clearInterval(timer);
     }, [poll, pollSeconds]);
 
-    return <div className="mx-auto flex w-full max-w-7xl flex-col gap-6 p-4 md:p-8">
-        <header className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-            <div><div className="flex items-center gap-2 text-primary"><Activity className="size-5" /><span className="font-semibold">Monitor ABrasil</span></div><p className="text-sm text-muted-foreground">Central interna · atualização a cada {pollSeconds} segundos</p></div>
-            <Button variant="outline" size="sm" onClick={() => router.reload()}><RefreshCw /> Atualizar agora</Button>
-        </header>
-        <nav className="grid grid-cols-2 gap-2 sm:flex" aria-label="Navegação do monitor">{(liveMode ? navigation.slice(0, 2) : navigation).map(([label, href, Icon]) => <Button key={href} variant="ghost" className="justify-start" asChild><Link href={href}><Icon />{label}</Link></Button>)}</nav>
-        <main>{children}</main>
-    </div>;
+    useEffect(() => {
+        const timer = window.setInterval(
+            () => tick((value) => value + 1),
+            10_000,
+        );
+        return () => window.clearInterval(timer);
+    }, []);
+
+    const freshness = collector?.last_run_at ?? updatedAt ?? null;
+
+    return (
+        <div className="mx-auto flex w-full max-w-7xl flex-col gap-6 p-4 md:p-8">
+            {title && (
+                <header className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
+                    <div>
+                        <h1 className="text-2xl font-semibold tracking-tight">
+                            {title}
+                        </h1>
+                        {description && (
+                            <p className="text-sm text-muted-foreground">
+                                {description}
+                            </p>
+                        )}
+                    </div>
+                    <div className="flex items-center gap-3 text-xs text-muted-foreground">
+                        <span aria-live="polite">
+                            {freshness
+                                ? `Dados de ${formatRelative(freshness)}`
+                                : 'Sem dados ainda'}{' '}
+                            · atualiza a cada {pollSeconds}s
+                        </span>
+                        <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={refreshing}
+                            onClick={() =>
+                                router.reload({
+                                    onStart: () => setRefreshing(true),
+                                    onFinish: () => setRefreshing(false),
+                                })
+                            }
+                        >
+                            <RefreshCw
+                                className={refreshing ? 'animate-spin' : ''}
+                            />{' '}
+                            Atualizar
+                        </Button>
+                    </div>
+                </header>
+            )}
+            {collector?.stale && (
+                <div
+                    role="alert"
+                    className="flex gap-3 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                    <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                    <div>
+                        <p className="font-medium">
+                            O coletor não está rodando
+                        </p>
+                        <p>
+                            {collector.last_run_at
+                                ? `A última coleta foi ${formatRelative(collector.last_run_at)}. Os números abaixo podem estar desatualizados e nenhum alerta novo será aberto.`
+                                : 'Nenhuma coleta registrada ainda. O histórico e os alertas aparecem depois da primeira execução de monitor:collect.'}{' '}
+                            Verifique o serviço{' '}
+                            <code className="font-mono">
+                                a1-monitor-scheduler
+                            </code>
+                            .
+                        </p>
+                    </div>
+                </div>
+            )}
+            <main className="flex flex-col gap-6">{children}</main>
+        </div>
+    );
 }

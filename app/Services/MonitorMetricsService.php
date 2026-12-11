@@ -129,11 +129,12 @@ class MonitorMetricsService
                             'at_limit' => $rows->filter(fn (array $row): bool => $row['connection_limit'] !== null && $row['active_connections'] >= $row['connection_limit'])->count(),
                             'blocked_attempts' => $rows->sum('blocked_attempts'),
                         ],
+                        'tenants' => $rows->sortBy(fn (array $row): int => ['blocked' => 0, 'limit' => 1, 'unavailable' => 2, 'stale' => 3][$row['status']] ?? 4)->values()->all(),
                     ];
                 }
 
                 if (isset($healthChecks[$slug])) {
-                    return [...$this->healthSnapshot($slug, $healthChecks[$slug]), 'slug' => $slug, 'kind' => 'health', 'whatsapp' => null];
+                    return [...$this->healthSnapshot($slug, $healthChecks[$slug]), 'slug' => $slug, 'kind' => 'health', 'whatsapp' => null, 'tenants' => []];
                 }
 
                 return null;

@@ -1,32 +1,514 @@
-import { Head, Link, router } from '@inertiajs/react';
-import { AlertTriangle, Building2, Gauge, ShieldAlert, UsersRound } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { Head, Link } from '@inertiajs/react';
+import {
+    AlertOctagon,
+    AlertTriangle,
+    ArrowRight,
+    CheckCircle2,
+    HardDrive,
+    Lock,
+    MessageCircle,
+} from 'lucide-react';
 import { MonitorShell } from '@/components/monitor-shell';
-import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
+import { type Bar, Meter, UptimeBars } from '@/components/monitor/charts';
+import { formatMs, formatUptime } from '@/components/monitor/format';
+import { type Alert, AlertItem } from '@/components/monitor/alert-item';
+import { type ServiceStatus, StatusLabel } from '@/components/monitor/status';
+import { cn } from '@/lib/utils';
 
-type Tenant = { id: number | string; name: string; product: { name: string; slug: string }; active_connections: number; connection_limit: number | null; blocked_attempts: number; status: 'normal' | 'limit' | 'blocked' | 'stale' | 'unavailable'; last_updated_at: string };
-type Source = { product: string; status: 'available' | 'unavailable' | 'not_configured'; last_success_at: string | null };
-type Dashboard = { indicators: { tenants: number; active_connections: number; at_limit: number; blocked_attempts: number }; tenants: Tenant[]; connection_history: { label: string; connections: number }[] };
-const labels = { normal: 'Normal', limit: 'No limite', blocked: 'Tentativa bloqueada', stale: 'Dados desatualizados', unavailable: 'Integração indisponível' };
-const colors = { normal: 'bg-emerald-100 text-emerald-800', limit: 'bg-amber-100 text-amber-800', blocked: 'bg-red-100 text-red-800', stale: 'bg-slate-100 text-slate-800', unavailable: 'bg-slate-100 text-slate-800' };
+type Service = {
+    slug: string;
+    name: string;
+    kind: 'whatsapp' | 'health';
+    status: ServiceStatus;
+    response_ms: number | null;
+    last_check_at: string | null;
+    uptime_24h: number | null;
+    uptime_7d: number | null;
+    p95_24h: number | null;
+    bars: Bar[];
+    whatsapp: { tenants: number; active_connections: number } | null;
+};
 
-function LineChart({ history }: { history: Dashboard['connection_history'] }) {
-    if (history.length === 0) return <section className="rounded-xl border p-5"><h2 className="font-semibold">Conexões ativas · últimos 7 dias</h2><p className="mt-4 text-sm text-muted-foreground">Ainda não há histórico real de sete dias.</p></section>;
-    const maximum = Math.max(...history.map((point) => point.connections), 1);
-    const points = history.map((point, index) => `${(index / Math.max(history.length - 1, 1)) * 100},${100 - (point.connections / maximum) * 82 - 9}`).join(' ');
-    return <section className="rounded-xl border p-5"><h2 className="font-semibold">Conexões ativas · últimos 7 dias</h2><p className="text-sm text-muted-foreground">Unidade: conexões</p><svg className="mt-4 h-52 w-full overflow-visible" viewBox="0 0 100 100" role="img" aria-label="Evolução diária das conexões ativas nos últimos sete dias"><line x1="0" x2="100" y1="91" y2="91" className="stroke-border" vectorEffect="non-scaling-stroke" /><polyline fill="none" className="stroke-blue-600" strokeWidth="3" vectorEffect="non-scaling-stroke" points={points} />{history.map((point, index) => <g key={point.label}><circle cx={(index / Math.max(history.length - 1, 1)) * 100} cy={100 - (point.connections / maximum) * 82 - 9} r="2.5" className="fill-blue-600" /><text x={(index / Math.max(history.length - 1, 1)) * 100} y="99" textAnchor="middle" className="fill-muted-foreground text-[6px]">{point.label}</text><title>{`${point.label}: ${point.connections} conexões`}</title></g>)}</svg><div className="flex flex-wrap gap-3 text-xs text-muted-foreground"><span><span className="mr-1 inline-block size-2 rounded-full bg-blue-600" />Conexões ativas</span>{history.map((point) => <span key={point.label}>{point.label}: {point.connections}</span>)}</div></section>;
+type Tenant = {
+    id: string;
+    name: string;
+    product: { name: string };
+    active_connections: number;
+    connection_limit: number | null;
+    blocked_attempts: number;
+    status: string;
+};
+type Host = {
+    cpu_pct: number | null;
+    load1: number | null;
+    cpu_count: number | null;
+    mem_used_pct: number | null;
+    mem_total_mb: number | null;
+    disk_used_pct: number | null;
+    disk_total_gb: number | null;
+    recorded_at: string;
+} | null;
+type Certificate = {
+    domain: string;
+    days_left: number | null;
+    ok: boolean;
+} | null;
+type Thresholds = {
+    disk_warning: number;
+    disk_critical: number;
+    memory_warning: number;
+    load_per_cpu_warning: number;
+    cert_warning_days: number;
+    cert_critical_days: number;
+};
+
+type Props = {
+    collector: { last_run_at: string | null; stale: boolean };
+    services: Service[];
+    alerts: Alert[];
+    whatsapp: {
+        tenants: number;
+        active_connections: number;
+        attention: Tenant[];
+        attention_total: number;
+    };
+    host: Host;
+    certificates: { total: number; next: Certificate; failing: number };
+    thresholds: Thresholds;
+    pollSeconds: number;
+};
+
+function StatusHero({
+    services,
+    alerts,
+}: {
+    services: Service[];
+    alerts: Alert[];
+}) {
+    const monitored = services.filter((s) => s.status !== 'not_configured');
+    const down = monitored.filter((s) => s.status === 'down');
+    const critical = alerts.filter((a) => a.severity === 'critical').length;
+    const tone =
+        down.length || critical
+            ? 'critical'
+            : alerts.length || monitored.some((s) => s.status === 'degraded')
+              ? 'warning'
+              : 'ok';
+    const Icon =
+        tone === 'critical'
+            ? AlertOctagon
+            : tone === 'warning'
+              ? AlertTriangle
+              : CheckCircle2;
+    const title =
+        tone === 'critical'
+            ? down.length
+                ? `${down.map((s) => s.name).join(', ')} fora do ar`
+                : `${critical} problema${critical > 1 ? 's' : ''} crítico${critical > 1 ? 's' : ''}`
+            : tone === 'warning'
+              ? `${alerts.length || 'Há'} ${alerts.length === 1 ? 'ponto' : 'pontos'} de atenção`
+              : 'Tudo operacional';
+    const up = monitored.filter(
+        (s) => s.status === 'up' || s.status === 'degraded',
+    ).length;
+
+    return (
+        <section
+            className={cn(
+                'flex flex-col gap-3 rounded-xl border p-5 sm:flex-row sm:items-center sm:justify-between',
+                tone === 'critical' &&
+                    'border-red-300 bg-red-50 dark:border-red-900 dark:bg-red-950/30',
+                tone === 'warning' &&
+                    'border-amber-300 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/30',
+                tone === 'ok' &&
+                    'border-emerald-200 bg-emerald-50 dark:border-emerald-900 dark:bg-emerald-950/30',
+            )}
+        >
+            <div className="flex items-center gap-3">
+                <Icon
+                    className={cn(
+                        'size-8 shrink-0',
+                        tone === 'critical'
+                            ? 'text-red-600'
+                            : tone === 'warning'
+                              ? 'text-amber-600'
+                              : 'text-emerald-600',
+                    )}
+                />
+                <div>
+                    <p className="text-lg font-semibold">{title}</p>
+                    <p className="text-sm text-muted-foreground">
+                        {up} de {monitored.length} produtos respondendo ·{' '}
+                        {alerts.length === 0
+                            ? 'nenhum alerta ativo'
+                            : `${alerts.length} alerta${alerts.length > 1 ? 's' : ''} ativo${alerts.length > 1 ? 's' : ''}`}
+                    </p>
+                </div>
+            </div>
+            {alerts.length > 0 && (
+                <Link
+                    href="/monitor/alerts"
+                    className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"
+                >
+                    Ver alertas <ArrowRight className="size-4" />
+                </Link>
+            )}
+        </section>
+    );
 }
 
-function UsageChart({ tenants }: { tenants: Tenant[] }) {
-    const maximum = Math.max(...tenants.map((tenant) => tenant.connection_limit ?? tenant.active_connections), 1);
-    return <section className="rounded-xl border p-5"><h2 className="font-semibold">Uso de conexões por tenant</h2><p className="text-sm text-muted-foreground">Unidade: conexões ativas / limite configurado</p><div className="mt-5 space-y-4">{tenants.map((tenant) => <div key={tenant.id}><div className="mb-1 flex justify-between gap-3 text-sm"><span className="truncate font-medium">{tenant.name}</span><span>{tenant.connection_limit === null ? `${tenant.active_connections} / —` : `${tenant.active_connections} / ${tenant.connection_limit}`}</span></div><div className="h-3 overflow-hidden rounded-full bg-slate-100" role="progressbar" aria-label={`${tenant.name}: ${tenant.active_connections} conexões`} aria-valuenow={tenant.active_connections} aria-valuemax={tenant.connection_limit ?? maximum}><div className={`h-full rounded-full ${tenant.status === 'blocked' ? 'bg-red-600' : tenant.status === 'limit' ? 'bg-amber-500' : 'bg-blue-600'}`} style={{ width: `${Math.min(100, (tenant.active_connections / (tenant.connection_limit ?? maximum)) * 100)}%` }} /></div></div>)}</div><p className="mt-4 text-xs text-muted-foreground">Legenda: azul normal, amarelo no limite, vermelho tentativa bloqueada.</p></section>;
+function ServiceRow({ service }: { service: Service }) {
+    const idle = service.status === 'not_configured';
+    return (
+        <li className="grid gap-3 px-5 py-4 md:grid-cols-[minmax(0,11rem)_minmax(0,1fr)_7.5rem] md:items-center md:gap-6">
+            <div className="min-w-0">
+                <p className="truncate font-medium">{service.name}</p>
+                <StatusLabel status={service.status} className="text-xs" />
+            </div>
+            <div className={cn(idle && 'opacity-40')}>
+                <UptimeBars bars={service.bars} label={service.name} />
+            </div>
+            <dl className="grid grid-cols-3 gap-2 text-sm md:grid-cols-1 md:gap-0.5 md:text-right">
+                <div>
+                    <dt className="sr-only">Disponibilidade 24 h</dt>
+                    <dd className="font-semibold tabular-nums">
+                        {formatUptime(service.uptime_24h)}
+                    </dd>
+                    <dd className="text-[11px] text-muted-foreground">
+                        uptime 24 h
+                    </dd>
+                </div>
+                <div className="md:mt-1">
+                    <dt className="sr-only">Tempo de resposta</dt>
+                    <dd className="tabular-nums">
+                        {formatMs(service.response_ms)}
+                    </dd>
+                    <dd className="text-[11px] text-muted-foreground">
+                        p95 {formatMs(service.p95_24h)}
+                    </dd>
+                </div>
+            </dl>
+        </li>
+    );
 }
 
-export default function Overview({ dashboard, canSimulate, source, sources, fetchedAt, pollSeconds }: { dashboard: Dashboard; canSimulate: boolean; source: string; sources: Source[]; fetchedAt: string | null; pollSeconds: number }) {
-    const [filter, setFilter] = useState<'all' | Tenant['status']>('all');
-    const tenants = useMemo(() => dashboard.tenants.filter((tenant) => filter === 'all' || tenant.status === filter), [dashboard.tenants, filter]);
-    const simulate = (tenant: Tenant, action: 'connect' | 'blocked' | 'release') => router.post(`/monitor/products/${tenant.product.slug}/simulate`, { action }, { preserveScroll: true });
-    const cards = [[Building2, 'Tenants monitorados', dashboard.indicators.tenants], [UsersRound, 'Conexões ativas', dashboard.indicators.active_connections], [Gauge, 'Tenants no limite', dashboard.indicators.at_limit], [ShieldAlert, 'Tentativas bloqueadas', dashboard.indicators.blocked_attempts]] as const;
-    return <><Head title="Dashboard" /><MonitorShell pollSeconds={pollSeconds} liveMode={!canSimulate}><section><h1 className="text-2xl font-bold">Dashboard operacional</h1><p className="text-muted-foreground">Fonte: {source} · Última consulta: {fetchedAt ? new Date(fetchedAt).toLocaleString('pt-BR') : 'sem dados'}</p>{sources.length > 0 && <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm">{sources.map((item) => <p key={item.product} className={item.status === 'unavailable' ? 'text-red-700 dark:text-red-400' : 'text-muted-foreground'}>{item.product}: {item.status === 'available' ? 'disponível' : item.status === 'not_configured' ? 'sem integração' : 'indisponível'} · última amostra: {item.last_success_at ? new Date(item.last_success_at).toLocaleString('pt-BR') : 'nenhuma'}</p>)}</div>}</section><div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{cards.map(([Icon, label, value]) => <article key={label} className="rounded-xl border p-5"><Icon className="mb-3 size-5 text-blue-600" /><p className="text-sm text-muted-foreground">{label}</p><p className="text-3xl font-bold">{value}</p></article>)}</div><div className="mt-6 grid gap-6 lg:grid-cols-2"><LineChart history={dashboard.connection_history} /><UsageChart tenants={dashboard.tenants} /></div><section className="mt-8"><div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center"><div><h2 className="text-lg font-semibold">Tenants</h2><p className="text-sm text-muted-foreground">Bloqueios aparecem primeiro para priorizar a ação.</p></div><div className="flex flex-wrap gap-2">{([['all', 'Todos'], ['normal', 'Normal'], ['limit', 'No limite'], ['blocked', 'Bloqueado']] as const).map(([value, label]) => <Button key={value} size="sm" variant={filter === value ? 'default' : 'outline'} onClick={() => setFilter(value)}>{label}</Button>)}</div></div>{tenants.length === 0 ? <div className="mt-4 rounded-xl border border-dashed p-10 text-center text-muted-foreground">Nenhum tenant corresponde ao filtro.</div> : <div className="mt-4 overflow-x-auto rounded-xl border"><table className="w-full min-w-[760px] text-sm"><thead className="bg-muted/50 text-left"><tr><th className="p-4">Tenant</th><th>Conexões ativas</th><th>Limite</th><th>Situação</th><th>Última atualização</th><th className="p-4">Ações</th></tr></thead><tbody>{tenants.map((tenant) => <tr key={tenant.id} className={`border-t ${tenant.status === 'blocked' ? 'bg-red-50/80 dark:bg-red-950/20' : ''}`}><td className="p-4">{!canSimulate ? <span className="font-medium">{tenant.name}</span> : <Link className="font-medium hover:underline" href={`/monitor/products/${tenant.product.slug}/tenants/${tenant.id}`}>{tenant.name}</Link>}<p className="text-xs text-muted-foreground">{tenant.product.name}</p></td><td>{tenant.active_connections}</td><td>{tenant.connection_limit ?? 'Não definido'}</td><td><Badge className={colors[tenant.status]} variant="outline">{tenant.status === 'blocked' && <AlertTriangle />}{labels[tenant.status]}</Badge></td><td>{new Date(tenant.last_updated_at).toLocaleString('pt-BR')}</td><td className="p-4">{canSimulate && tenant.connection_limit !== null && <div className="flex gap-2"><Button size="sm" variant="outline" onClick={() => simulate(tenant, 'connect')}>Conectar</Button><Button size="sm" variant="destructive" onClick={() => simulate(tenant, 'blocked')}>11ª tentativa</Button><Button size="sm" variant="outline" onClick={() => simulate(tenant, 'release')}>Liberar</Button></div>}</td></tr>)}</tbody></table></div>}</section></MonitorShell></>;
+function Tile({
+    title,
+    icon: Icon,
+    href,
+    children,
+}: {
+    title: string;
+    icon: typeof HardDrive;
+    href: string;
+    children: React.ReactNode;
+}) {
+    return (
+        <section className="flex flex-col rounded-xl border p-5">
+            <div className="mb-4 flex items-center justify-between">
+                <h2 className="flex items-center gap-2 text-sm font-semibold">
+                    <Icon className="size-4 text-muted-foreground" /> {title}
+                </h2>
+                <Link
+                    href={href}
+                    className="text-xs text-primary hover:underline"
+                >
+                    Detalhes
+                </Link>
+            </div>
+            <div className="flex-1">{children}</div>
+        </section>
+    );
+}
+
+function MeterRow({
+    label,
+    value,
+    detail,
+    warning,
+    critical,
+}: {
+    label: string;
+    value: number | null;
+    detail?: string;
+    warning: number;
+    critical?: number;
+}) {
+    return (
+        <div>
+            <div className="mb-1 flex justify-between text-sm">
+                <span>{label}</span>
+                <span className="tabular-nums">
+                    <b>{value === null ? '—' : `${Math.round(value)}%`}</b>
+                    {detail && (
+                        <span className="text-muted-foreground"> {detail}</span>
+                    )}
+                </span>
+            </div>
+            <Meter
+                value={value}
+                warning={warning}
+                critical={critical}
+                label={label}
+            />
+        </div>
+    );
+}
+
+export default function Overview({
+    collector,
+    services,
+    alerts,
+    whatsapp,
+    host,
+    certificates,
+    thresholds,
+    pollSeconds,
+}: Props) {
+    const cpuWarning =
+        thresholds.load_per_cpu_warning * 100 > 100
+            ? 90
+            : thresholds.load_per_cpu_warning * 100;
+    const next = certificates.next;
+
+    return (
+        <>
+            <Head title="Visão geral" />
+            <MonitorShell
+                title="Visão geral"
+                description="Saúde dos produtos, do servidor e o que precisa de ação agora."
+                pollSeconds={pollSeconds}
+                collector={collector}
+            >
+                <StatusHero services={services} alerts={alerts} />
+
+                <div className="grid gap-6 lg:grid-cols-3">
+                    <section className="overflow-hidden rounded-xl border lg:col-span-2">
+                        <div className="flex items-center justify-between border-b px-5 py-3">
+                            <h2 className="font-semibold">Produtos</h2>
+                            <div
+                                className="flex items-center gap-3 text-[11px] text-muted-foreground"
+                                aria-hidden
+                            >
+                                <span className="flex items-center gap-1">
+                                    <span className="size-2 rounded-[2px] bg-emerald-500" />
+                                    ok
+                                </span>
+                                <span className="flex items-center gap-1">
+                                    <span className="size-2 rounded-[2px] bg-amber-500" />
+                                    falha parcial
+                                </span>
+                                <span className="flex items-center gap-1">
+                                    <span className="size-2 rounded-[2px] bg-red-500" />
+                                    fora
+                                </span>
+                                <span className="flex items-center gap-1">
+                                    <span className="size-2 rounded-[2px] bg-muted" />
+                                    sem dado
+                                </span>
+                            </div>
+                        </div>
+                        <ul className="divide-y">
+                            {services.map((service) => (
+                                <ServiceRow
+                                    key={service.slug}
+                                    service={service}
+                                />
+                            ))}
+                        </ul>
+                    </section>
+
+                    <section className="flex flex-col rounded-xl border">
+                        <div className="flex items-center justify-between border-b px-5 py-3">
+                            <h2 className="font-semibold">Alertas ativos</h2>
+                            <Link
+                                href="/monitor/alerts"
+                                className="text-xs text-primary hover:underline"
+                            >
+                                Histórico
+                            </Link>
+                        </div>
+                        {alerts.length === 0 ? (
+                            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
+                                <CheckCircle2 className="size-8 text-emerald-600" />
+                                <p className="font-medium">Nada exige ação</p>
+                                <p className="text-xs text-muted-foreground">
+                                    Quedas, lentidão, disco, memória,
+                                    certificados e limites do WhatsApp são
+                                    verificados a cada minuto.
+                                </p>
+                            </div>
+                        ) : (
+                            <div className="flex flex-col gap-1 p-2">
+                                {alerts.slice(0, 6).map((alert) => (
+                                    <AlertItem
+                                        key={alert.id}
+                                        alert={alert}
+                                        compact
+                                    />
+                                ))}
+                                {alerts.length > 6 && (
+                                    <Link
+                                        href="/monitor/alerts"
+                                        className="p-2 text-center text-xs text-primary hover:underline"
+                                    >
+                                        + {alerts.length - 6} alertas
+                                    </Link>
+                                )}
+                            </div>
+                        )}
+                    </section>
+                </div>
+
+                <div className="grid gap-6 md:grid-cols-3">
+                    <Tile
+                        title="Servidor"
+                        icon={HardDrive}
+                        href="/monitor/infrastructure"
+                    >
+                        {host ? (
+                            <div className="space-y-3">
+                                <MeterRow
+                                    label="CPU"
+                                    value={host.cpu_pct}
+                                    detail={
+                                        host.load1 !== null
+                                            ? `load ${host.load1.toFixed(2)}`
+                                            : undefined
+                                    }
+                                    warning={cpuWarning}
+                                />
+                                <MeterRow
+                                    label="Memória"
+                                    value={host.mem_used_pct}
+                                    detail={
+                                        host.mem_total_mb
+                                            ? `de ${Math.round(host.mem_total_mb / 1024)} GB`
+                                            : undefined
+                                    }
+                                    warning={thresholds.memory_warning}
+                                />
+                                <MeterRow
+                                    label="Disco"
+                                    value={host.disk_used_pct}
+                                    detail={
+                                        host.disk_total_gb
+                                            ? `de ${Math.round(host.disk_total_gb)} GB`
+                                            : undefined
+                                    }
+                                    warning={thresholds.disk_warning}
+                                    critical={thresholds.disk_critical}
+                                />
+                            </div>
+                        ) : (
+                            <p className="text-sm text-muted-foreground">
+                                Aguardando a primeira coleta.
+                            </p>
+                        )}
+                    </Tile>
+
+                    <Tile
+                        title="Certificados HTTPS"
+                        icon={Lock}
+                        href="/monitor/infrastructure#certificados"
+                    >
+                        {certificates.total === 0 ? (
+                            <p className="text-sm text-muted-foreground">
+                                Nenhum domínio configurado em
+                                A1_MONITOR_TLS_DOMAINS.
+                            </p>
+                        ) : (
+                            <div>
+                                <p className="text-sm text-muted-foreground">
+                                    Próximo vencimento
+                                </p>
+                                <p
+                                    className={cn(
+                                        'text-3xl font-semibold tabular-nums',
+                                        next &&
+                                            next.days_left !== null &&
+                                            next.days_left <
+                                                thresholds.cert_warning_days &&
+                                            'text-amber-600',
+                                        next &&
+                                            next.days_left !== null &&
+                                            next.days_left <
+                                                thresholds.cert_critical_days &&
+                                            'text-red-600',
+                                    )}
+                                >
+                                    {next?.days_left ?? '—'}{' '}
+                                    <span className="text-base font-normal text-muted-foreground">
+                                        dias
+                                    </span>
+                                </p>
+                                <p className="truncate text-sm">
+                                    {next?.domain}
+                                </p>
+                                <p className="mt-3 text-xs text-muted-foreground">
+                                    {certificates.failing > 0 ? (
+                                        <span className="font-medium text-red-600">
+                                            {certificates.failing} domínio(s)
+                                            com problema ·{' '}
+                                        </span>
+                                    ) : null}
+                                    {certificates.total} domínios verificados no
+                                    nginx
+                                </p>
+                            </div>
+                        )}
+                    </Tile>
+
+                    <Tile
+                        title="WhatsApp"
+                        icon={MessageCircle}
+                        href="/monitor/products#whatsapp"
+                    >
+                        <p className="text-sm text-muted-foreground">
+                            <b className="text-2xl font-semibold text-foreground tabular-nums">
+                                {whatsapp.active_connections}
+                            </b>{' '}
+                            conexões ativas em {whatsapp.tenants} clientes
+                        </p>
+                        {whatsapp.attention_total === 0 ? (
+                            <p className="mt-3 flex items-center gap-1.5 text-sm text-emerald-700 dark:text-emerald-400">
+                                <CheckCircle2 className="size-4" /> Nenhum
+                                cliente no limite
+                            </p>
+                        ) : (
+                            <ul className="mt-3 space-y-1.5 text-sm">
+                                {whatsapp.attention.map((tenant) => (
+                                    <li
+                                        key={tenant.id}
+                                        className="flex items-center justify-between gap-2"
+                                    >
+                                        <span className="min-w-0 truncate">
+                                            {tenant.name}{' '}
+                                            <span className="text-xs text-muted-foreground">
+                                                · {tenant.product.name}
+                                            </span>
+                                        </span>
+                                        <span
+                                            className={cn(
+                                                'shrink-0 text-xs font-medium tabular-nums',
+                                                tenant.status === 'blocked'
+                                                    ? 'text-red-600'
+                                                    : 'text-amber-600',
+                                            )}
+                                        >
+                                            {tenant.active_connections}/
+                                            {tenant.connection_limit}{' '}
+                                            {tenant.status === 'blocked'
+                                                ? '· recusando'
+                                                : '· no limite'}
+                                        </span>
+                                    </li>
+                                ))}
+                            </ul>
+                        )}
+                    </Tile>
+                </div>
+            </MonitorShell>
+        </>
+    );
 }

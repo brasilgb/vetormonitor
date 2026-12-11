@@ -16,4 +16,38 @@ return [
     // Visão Produtos: exatamente estes produtos, nesta ordem.
     'products' => ['vetoros', 'vetorsales', 'vetorsmart', 'vetorflex', 'vetorleads'],
     'poll_seconds' => max(5, (int) env('A1_MONITOR_POLL_SECONDS', 30)),
+
+    // Coletor (php artisan monitor:collect, agendado a cada minuto pelo scheduler).
+    'collector' => [
+        // Sem execução há mais que isto: o painel avisa que os dados estão parados.
+        'stale_after_seconds' => 180,
+        'retention_days' => (int) env('A1_MONITOR_RETENTION_DAYS', 8),
+        // /proc do host: dentro do container, /proc/loadavg e /proc/meminfo refletem a VPS inteira.
+        'proc_path' => env('A1_MONITOR_PROC_PATH', '/proc'),
+        'disk_path' => env('A1_MONITOR_DISK_PATH', '/'),
+    ],
+
+    // Limiares dos alertas automáticos.
+    'thresholds' => [
+        'down_after_failures' => 2,      // falhas consecutivas para declarar "fora do ar"
+        'slow_ms' => 2000,               // resposta lenta (3 verificações seguidas)
+        'disk_warning' => 80, 'disk_critical' => 90,
+        'memory_warning' => 90,
+        'load_per_cpu_warning' => 1.5,   // load de 1 min / núcleos, sustentado por 5 minutos
+        'cert_warning_days' => 14, 'cert_critical_days' => 5,
+    ],
+
+    // Certificados TLS conferidos no próprio nginx (o que o visitante recebe), por SNI.
+    'tls' => [
+        'host' => env('A1_MONITOR_TLS_HOST', 'nginx'),
+        'port' => (int) env('A1_MONITOR_TLS_PORT', 443),
+        'domains' => array_values(array_filter(array_map('trim', explode(',', (string) env('A1_MONITOR_TLS_DOMAINS', ''))))),
+        'check_every_minutes' => 60,
+    ],
+
+    // Fuso dos horários escritos nos textos dos alertas (a interface usa o fuso do navegador).
+    'display_timezone' => env('A1_MONITOR_TIMEZONE', 'America/Sao_Paulo'),
+
+    // E-mail para alertas (abertura de crítico/aviso e resolução). Vazio = só no painel.
+    'alert_mail_to' => env('A1_MONITOR_ALERT_EMAIL'),
 ];
