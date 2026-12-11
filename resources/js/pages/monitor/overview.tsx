@@ -74,6 +74,18 @@ type Props = {
     };
     host: Host;
     certificates: { total: number; next: Certificate; failing: number };
+    containers: {
+        enabled: boolean;
+        ok: boolean;
+        total: number;
+        running: number;
+        problems: {
+            id: string;
+            service: string;
+            project: string;
+            problem: string;
+        }[];
+    };
     thresholds: Thresholds;
     pollSeconds: number;
 };
@@ -262,6 +274,7 @@ export default function Overview({
     whatsapp,
     host,
     certificates,
+    containers,
     thresholds,
     pollSeconds,
 }: Props) {
@@ -399,6 +412,27 @@ export default function Overview({
                                     warning={thresholds.disk_warning}
                                     critical={thresholds.disk_critical}
                                 />
+                                {containers.enabled && containers.total > 0 && (
+                                    <Link
+                                        href="/monitor/infrastructure#containers"
+                                        className="flex items-center justify-between border-t pt-3 text-sm hover:underline"
+                                    >
+                                        <span>Containers</span>
+                                        <span
+                                            className={cn(
+                                                'tabular-nums',
+                                                containers.problems.length > 0
+                                                    ? 'font-semibold text-red-600'
+                                                    : 'text-muted-foreground',
+                                            )}
+                                        >
+                                            {containers.running}/
+                                            {containers.total} rodando
+                                            {containers.problems.length > 0 &&
+                                                ` · ${containers.problems.map((c) => c.service).join(', ')}`}
+                                        </span>
+                                    </Link>
+                                )}
                             </div>
                         ) : (
                             <p className="text-sm text-muted-foreground">

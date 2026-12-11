@@ -6,6 +6,7 @@ use App\Models\MonitorAlert;
 use App\Models\MonitorCheck;
 use App\Models\MonitorHostSample;
 use App\Services\Probes\CertificateProbe;
+use App\Services\Probes\ContainerProbe;
 use App\Services\Probes\HostProbe;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Carbon;
@@ -26,10 +27,15 @@ class MonitorCollector
 
     public const CERTIFICATES_KEY = 'monitor:certificates';
 
+    public const CONTAINERS_KEY = 'monitor:containers';
+
+    private const CONTAINER_TRACK_KEY = 'monitor:containers:track';
+
     public function __construct(
         private MonitorMetricsService $metrics,
         private HostProbe $host,
         private CertificateProbe $certificates,
+        private ContainerProbe $containers,
     ) {}
 
     /** @return array{products: int, alerts_opened: int, alerts_resolved: int} */
@@ -55,11 +61,13 @@ class MonitorCollector
         $hostSample = MonitorHostSample::query()->create([...$sample, 'recorded_at' => $now]);
 
         $certificates = $this->certificates();
+        $containers = $this->containers->read();
 
         $conditions = [
             ...$this->productConditions($products),
             ...$this->hostConditions($hostSample),
             ...$this->certificateConditions($certificates['items']),
+            ...$this->containerConditions($containers, $now),
         ];
         [$opened, $resolved] = $this->reconcile($conditions, $now);
 
@@ -218,6 +226,95 @@ class MonitorCollector
     }
 
     /**
+     * Estado por serviço do compose, com memória entre coletas (cache): coletas seguidas sem container
+     * rodando, healthcheck falhando e aumento do RestartCount (reinício automático = crash).
+     *
+     * @param  array{ok: bool, error: ?string, items: array<int, array<string, mixed>>}  $snapshot
+     * @return array<string, array{severity: string, category: string, title: string, detail: string, link: ?string}>
+     */
+    private function containerConditions(array $snapshot, CarbonInterface $now): array
+    {
+        if ($snapshot['error'] === 'not_configured') {
+            Cache::forget(self::CONTAINERS_KEY);
+
+            return [];
+        }
+
+        $link = '/monitor/infrastructure#containers';
+        if (! $snapshot['ok']) {
+            $previous = Cache::get(self::CONTAINERS_KEY);
+            Cache::forever(self::CONTAINERS_KEY, [...(is_array($previous) ? $previous : ['items' => []]), 'ok' => false, 'error' => $snapshot['error'], 'checked_at' => $now->utc()->toIso8601String()]);
+
+            // Sem leitura não há como saber se os problemas acabaram: mantém os alertas de container abertos.
+            $kept = MonitorAlert::query()->active()->where('key', 'like', 'container:%')->get()
+                ->mapWithKeys(fn (MonitorAlert $alert): array => [$alert->key => $alert->only(['severity', 'category', 'title', 'detail', 'link'])])->all();
+
+            return [...$kept, 'containers:access' => ['severity' => 'warning', 'category' => 'container', 'title' => 'Monitor sem acesso aos containers', 'detail' => (string) $snapshot['error'].'. Verifique o serviço a1-docker-proxy.', 'link' => $link]];
+        }
+
+        $config = (array) config('monitor.containers');
+        /** @var array<string, array<string, mixed>> $track */
+        $track = (array) Cache::get(self::CONTAINER_TRACK_KEY, []);
+        $groups = collect($snapshot['items'])->groupBy(fn (array $item): string => $item['project'].'/'.$item['service']);
+        $conditions = [];
+
+        foreach ($groups->keys()->merge(array_keys($track))->unique() as $key) {
+            $items = $groups->get($key, collect());
+            $state = $track[$key] ?? ['bad' => 0, 'unhealthy' => 0, 'restarts' => [], 'last_restart_at' => null, 'last_running_at' => null];
+            [$project, $service] = explode('/', (string) $key, 2);
+            $running = $items->where('state', 'running');
+
+            if ($items->isEmpty() && ($state['last_running_at'] === null || Carbon::parse($state['last_running_at'])->lt($now->copy()->subMinutes((int) $config['forget_after_minutes'])))) {
+                unset($track[$key]);
+
+                continue;
+            }
+
+            $state['bad'] = $running->isEmpty() ? $state['bad'] + 1 : 0;
+            if ($running->isNotEmpty()) {
+                $state['last_running_at'] = $now->utc()->toIso8601String();
+            }
+            $state['unhealthy'] = $running->contains('health', 'unhealthy') ? $state['unhealthy'] + 1 : 0;
+
+            $restarts = [];
+            foreach ($items as $item) {
+                $before = $state['restarts'][$item['id']] ?? null;
+                if ($before !== null && $item['restart_count'] > $before) {
+                    $state['last_restart_at'] = $now->utc()->toIso8601String();
+                }
+                $restarts[$item['id']] = $item['restart_count'];
+            }
+            $state['restarts'] = $restarts;
+            $track[$key] = $state;
+
+            $worst = $items->first(fn (array $item): bool => $item['state'] !== 'running') ?? $items->first();
+            if ($state['bad'] >= (int) $config['down_after_checks']) {
+                $detail = $worst === null
+                    ? "{$project}: nenhum container deste serviço existe mais (removido ou falhou ao recriar)."
+                    : "{$project}: estado {$worst['state']}, código de saída {$worst['exit_code']}".($worst['oom_killed'] ? ', encerrado por falta de memória (OOM)' : '').'.';
+                $conditions["container:{$key}:down"] = ['severity' => 'critical', 'category' => 'container', 'title' => "Container {$service} parado", 'detail' => $detail, 'link' => $link];
+            } elseif ($state['unhealthy'] >= (int) $config['down_after_checks']) {
+                $conditions["container:{$key}:unhealthy"] = ['severity' => 'warning', 'category' => 'container', 'title' => "Container {$service} com healthcheck falhando", 'detail' => "{$project}: o container está rodando, mas o próprio healthcheck reporta falha.", 'link' => $link];
+            }
+
+            if ($state['last_restart_at'] !== null && Carbon::parse($state['last_restart_at'])->gte($now->copy()->subMinutes((int) $config['restart_window_minutes']))) {
+                $total = $items->sum('restart_count');
+                $oom = $items->contains('oom_killed', true);
+                $conditions["container:{$key}:restarting"] = [
+                    'severity' => 'warning', 'category' => 'container', 'title' => "Container {$service} reiniciando sozinho",
+                    'detail' => "{$project}: {$total} reinício(s) automático(s) desde a criação, o último há menos de {$config['restart_window_minutes']} min".($oom ? '; houve encerramento por falta de memória (OOM)' : '').'. Veja os logs do container.',
+                    'link' => $link,
+                ];
+            }
+        }
+
+        Cache::forever(self::CONTAINER_TRACK_KEY, $track);
+        Cache::forever(self::CONTAINERS_KEY, ['ok' => true, 'error' => null, 'checked_at' => $now->utc()->toIso8601String(), 'items' => $snapshot['items']]);
+
+        return $conditions;
+    }
+
+    /**
      * @param  array<string, array{severity: string, category: string, title: string, detail: string, link: ?string}>  $conditions
      * @return array{0: int, 1: int}
      */
@@ -239,7 +336,8 @@ class MonitorCollector
             $this->notify($alert, false);
         }
 
-        foreach ($active->except(array_keys($conditions)) as $alert) {
+        // Comparação direta: except() usa notação de ponto e confunde chaves como "tls:vetoros.com.br".
+        foreach ($active->reject(fn (MonitorAlert $alert, string $key): bool => array_key_exists($key, $conditions)) as $alert) {
             $alert->update(['resolved_at' => $now]);
             $resolved++;
             $this->notify($alert, true);

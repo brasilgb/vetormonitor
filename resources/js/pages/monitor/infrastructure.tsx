@@ -1,5 +1,6 @@
 import { Head } from '@inertiajs/react';
 import {
+    Box,
     CheckCircle2,
     Cpu,
     Database,
@@ -8,6 +9,7 @@ import {
     MemoryStick,
     XCircle,
 } from 'lucide-react';
+import { useState } from 'react';
 import { MonitorShell } from '@/components/monitor-shell';
 import { type Point, Sparkline } from '@/components/monitor/charts';
 import {
@@ -16,6 +18,7 @@ import {
     formatMs,
     formatRelative,
 } from '@/components/monitor/format';
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
 type Host = {
@@ -46,6 +49,27 @@ type Certificate = {
     issuer: string | null;
     error: string | null;
 };
+type Container = {
+    id: string;
+    name: string;
+    project: string;
+    service: string;
+    state: string;
+    health: string;
+    restart_count: number;
+    oom_killed: boolean;
+    exit_code: number;
+    started_at: string | null;
+    image: string;
+    problem: 'stopped' | 'unhealthy' | 'starting' | 'ok';
+};
+type Containers = {
+    enabled: boolean;
+    ok: boolean;
+    error: string | null;
+    checked_at: string | null;
+    items: Container[];
+};
 type Thresholds = {
     slow_ms: number;
     disk_warning: number;
@@ -62,6 +86,7 @@ type Props = {
     hostSeries: { cpu: Point[]; memory: Point[]; disk: Point[]; db: Point[] };
     latency: Latency[];
     certificates: { checked_at: string | null; items: Certificate[] };
+    containers: Containers;
     thresholds: Thresholds;
     pollSeconds: number;
 };
@@ -113,12 +138,212 @@ function MetricCard({
     );
 }
 
+const problemMeta: Record<
+    Container['problem'],
+    { label: string; className: string }
+> = {
+    stopped: {
+        label: 'Parado',
+        className: 'text-red-700 dark:text-red-400 font-medium',
+    },
+    unhealthy: {
+        label: 'Healthcheck falhando',
+        className: 'text-amber-700 dark:text-amber-400 font-medium',
+    },
+    starting: { label: 'Iniciando', className: 'text-muted-foreground' },
+    ok: {
+        label: 'Rodando',
+        className: 'text-emerald-700 dark:text-emerald-400',
+    },
+};
+
+function ContainersSection({ containers }: { containers: Containers }) {
+    const [showAll, setShowAll] = useState(false);
+    const problems = containers.items.filter((c) => c.problem !== 'ok');
+    const restarted = containers.items.filter((c) => c.restart_count > 0);
+    const rows = showAll
+        ? containers.items
+        : containers.items.filter(
+              (c) => c.problem !== 'ok' || c.restart_count > 0,
+          );
+    const running = containers.items.filter(
+        (c) => c.state === 'running',
+    ).length;
+
+    return (
+        <section id="containers" className="scroll-mt-6">
+            <div className="mb-3 flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
+                <div>
+                    <h2 className="flex items-center gap-2 text-lg font-semibold">
+                        <Box className="size-4" /> Containers
+                    </h2>
+                    <p className="text-sm text-muted-foreground">
+                        Lidos a cada minuto com acesso somente leitura ao
+                        Docker. Parado por 2 coletas seguidas ou reiniciando
+                        sozinho vira alerta.
+                    </p>
+                </div>
+                {containers.items.length > 0 && (
+                    <Button
+                        size="sm"
+                        variant="outline"
+                        aria-pressed={showAll}
+                        onClick={() => setShowAll((v) => !v)}
+                    >
+                        {showAll
+                            ? 'Mostrar só os que pedem atenção'
+                            : `Ver todos (${containers.items.length})`}
+                    </Button>
+                )}
+            </div>
+            {!containers.enabled ? (
+                <div className="rounded-xl border border-dashed p-8 text-center text-sm text-muted-foreground">
+                    Monitoramento de containers desligado
+                    (A1_MONITOR_DOCKER_URL).
+                </div>
+            ) : containers.items.length === 0 ? (
+                <div className="rounded-xl border border-dashed p-8 text-center text-sm text-muted-foreground">
+                    {containers.error ??
+                        'Aguardando a primeira leitura dos containers.'}
+                </div>
+            ) : (
+                <>
+                    <div
+                        className={cn(
+                            'mb-3 flex items-center gap-2 rounded-lg border p-3 text-sm',
+                            problems.some((c) => c.problem === 'stopped')
+                                ? 'border-red-300 bg-red-50 dark:border-red-900 dark:bg-red-950/30'
+                                : problems.length
+                                  ? 'border-amber-300 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/30'
+                                  : 'border-emerald-200 bg-emerald-50 dark:border-emerald-900 dark:bg-emerald-950/30',
+                        )}
+                    >
+                        {problems.length === 0 ? (
+                            <CheckCircle2 className="size-4 text-emerald-600" />
+                        ) : (
+                            <XCircle className="size-4 text-red-600" />
+                        )}
+                        <span>
+                            <b className="tabular-nums">{running}</b> de{' '}
+                            <b className="tabular-nums">
+                                {containers.items.length}
+                            </b>{' '}
+                            rodando
+                            {problems.length > 0 &&
+                                ` · ${problems.length} com problema`}
+                            {restarted.length > 0 &&
+                                ` · ${restarted.length} já reiniciaram sozinhos`}
+                        </span>
+                        {!containers.ok && (
+                            <span className="ml-auto text-xs text-red-700 dark:text-red-400">
+                                {containers.error} (exibindo a última leitura)
+                            </span>
+                        )}
+                    </div>
+                    {rows.length === 0 ? (
+                        <p className="rounded-xl border border-dashed p-6 text-center text-sm text-muted-foreground">
+                            Todos os containers rodando, sem reinícios
+                            automáticos.
+                        </p>
+                    ) : (
+                        <div className="overflow-x-auto rounded-xl border">
+                            <table className="w-full min-w-[720px] text-sm">
+                                <thead className="bg-muted/50 text-left text-xs text-muted-foreground">
+                                    <tr>
+                                        <th className="px-4 py-2.5 font-medium">
+                                            Serviço
+                                        </th>
+                                        <th className="px-4 py-2.5 font-medium">
+                                            Situação
+                                        </th>
+                                        <th className="px-4 py-2.5 font-medium">
+                                            No ar desde
+                                        </th>
+                                        <th className="px-4 py-2.5 text-right font-medium">
+                                            Reinícios
+                                        </th>
+                                        <th className="px-4 py-2.5 font-medium">
+                                            Imagem
+                                        </th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y">
+                                    {rows.map((c) => (
+                                        <tr
+                                            key={c.id}
+                                            className={cn(
+                                                c.problem === 'stopped' &&
+                                                    'bg-red-50/70 dark:bg-red-950/20',
+                                            )}
+                                        >
+                                            <td className="px-4 py-2.5">
+                                                <p className="font-medium">
+                                                    {c.service}
+                                                </p>
+                                                <p className="text-xs text-muted-foreground">
+                                                    {c.project}
+                                                </p>
+                                            </td>
+                                            <td
+                                                className={cn(
+                                                    'px-4 py-2.5',
+                                                    problemMeta[c.problem]
+                                                        .className,
+                                                )}
+                                            >
+                                                {problemMeta[c.problem].label}
+                                                {c.problem === 'stopped' && (
+                                                    <span className="block text-xs font-normal">
+                                                        {c.state}, saída{' '}
+                                                        {c.exit_code}
+                                                        {c.oom_killed
+                                                            ? ' · sem memória (OOM)'
+                                                            : ''}
+                                                    </span>
+                                                )}
+                                            </td>
+                                            <td className="px-4 py-2.5 whitespace-nowrap text-muted-foreground">
+                                                {c.state === 'running' &&
+                                                c.started_at
+                                                    ? formatRelative(
+                                                          c.started_at,
+                                                      )
+                                                    : '—'}
+                                            </td>
+                                            <td
+                                                className={cn(
+                                                    'px-4 py-2.5 text-right tabular-nums',
+                                                    c.restart_count > 0 &&
+                                                        'font-semibold text-amber-600',
+                                                )}
+                                            >
+                                                {c.restart_count}
+                                            </td>
+                                            <td
+                                                className="max-w-64 truncate px-4 py-2.5 font-mono text-xs text-muted-foreground"
+                                                title={c.image}
+                                            >
+                                                {c.image}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </>
+            )}
+        </section>
+    );
+}
+
 export default function Infrastructure({
     collector,
     host,
     hostSeries,
     latency,
     certificates,
+    containers,
     thresholds,
     pollSeconds,
 }: Props) {
@@ -142,7 +367,7 @@ export default function Infrastructure({
             <Head title="Infraestrutura" />
             <MonitorShell
                 title="Infraestrutura"
-                description="A VPS que hospeda todos os produtos, o banco e os certificados HTTPS."
+                description="A VPS que hospeda todos os produtos: servidor, containers, banco e certificados HTTPS."
                 pollSeconds={pollSeconds}
                 collector={collector}
             >
@@ -302,6 +527,8 @@ export default function Infrastructure({
                         ))}
                     </div>
                 </section>
+
+                <ContainersSection containers={containers} />
 
                 <section id="certificados" className="scroll-mt-6">
                     <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">

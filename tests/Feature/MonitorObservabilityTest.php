@@ -6,6 +6,7 @@ use App\Models\MonitorHostSample;
 use App\Models\User;
 use App\Services\MonitorCollector;
 use App\Services\MonitorDashboard;
+use App\Services\Probes\CertificateProbe;
 use Illuminate\Support\Facades\Http;
 
 beforeEach(function () {
@@ -122,4 +123,95 @@ test('non internal users cannot open infrastructure or alerts', function () {
     $user = User::factory()->create();
     $this->actingAs($user)->get(route('monitor.infrastructure'))->assertForbidden();
     $this->actingAs($user)->get(route('monitor.alerts'))->assertForbidden();
+});
+
+function dockerContainer(string $id, string $service, string $state = 'running', int $restarts = 0, string $health = 'healthy'): array
+{
+    return ['Id' => $id.str_repeat('0', 52), 'Names' => ["/infra-abrasil-{$service}-1"], 'Image' => "{$service}:latest", 'State' => $state,
+        'Labels' => ['com.docker.compose.project' => 'infra-abrasil', 'com.docker.compose.service' => $service, 'com.docker.compose.oneoff' => 'False'],
+        '_inspect' => ['RestartCount' => $restarts, 'State' => ['Status' => $state, 'Health' => ['Status' => $health], 'OOMKilled' => false, 'ExitCode' => $state === 'running' ? 0 : 137, 'StartedAt' => '2026-12-11T10:00:00Z']]];
+}
+
+function fakeDocker(array ...$snapshots): void
+{
+    $lists = Http::sequence();
+    $inspects = Http::sequence();
+    foreach ($snapshots as $containers) {
+        $lists->push(array_map(fn (array $c): array => array_diff_key($c, ['_inspect' => 1]), $containers));
+        foreach ($containers as $c) {
+            $inspects->push($c['_inspect']);
+        }
+    }
+    Http::fake([
+        'docker.test/containers/json*' => $lists,
+        'docker.test/containers/*/json' => $inspects,
+        'leads.example.test/*' => Http::response(leadsPayload()),
+        'sales.example.test/up' => Http::response('ok'),
+    ]);
+}
+
+test('a container stopped for two collections opens a critical alert that resolves when it comes back', function () {
+    config(['monitor.containers.docker_url' => 'http://docker.test', 'monitor.containers.projects' => ['infra-abrasil']]);
+    fakeDocker(
+        [dockerContainer('aaaaaaaaaaaa', 'nginx'), dockerContainer('bbbbbbbbbbbb', 'vetoros-worker')],
+        [dockerContainer('aaaaaaaaaaaa', 'nginx'), dockerContainer('bbbbbbbbbbbb', 'vetoros-worker', 'exited')],
+        [dockerContainer('aaaaaaaaaaaa', 'nginx'), dockerContainer('bbbbbbbbbbbb', 'vetoros-worker', 'exited')],
+        [dockerContainer('aaaaaaaaaaaa', 'nginx'), dockerContainer('bbbbbbbbbbbb', 'vetoros-worker')],
+    );
+    $collector = app(MonitorCollector::class);
+
+    $collector->run();
+    $this->travel(1)->minutes();
+    $collector->run();
+    expect(MonitorAlert::query()->active()->where('category', 'container')->count())->toBe(0);
+
+    $this->travel(1)->minutes();
+    $collector->run();
+    $alert = MonitorAlert::query()->active()->sole();
+    expect($alert->key)->toBe('container:infra-abrasil/vetoros-worker:down')
+        ->and($alert->severity)->toBe('critical')
+        ->and($alert->detail)->toContain('código de saída 137');
+
+    $infra = app(MonitorDashboard::class)->infrastructure()['containers'];
+    expect($infra['items'][0]['service'])->toBe('vetoros-worker')->and($infra['items'][0]['problem'])->toBe('stopped');
+
+    $this->travel(1)->minutes();
+    $collector->run();
+    expect(MonitorAlert::query()->active()->count())->toBe(0);
+});
+
+test('an automatic restart opens a warning and docker access failures are reported', function () {
+    config(['monitor.containers.docker_url' => 'http://docker.test', 'monitor.containers.projects' => ['infra-abrasil']]);
+    fakeDocker(
+        [dockerContainer('cccccccccccc', 'waha', 'running', 0)],
+        [dockerContainer('cccccccccccc', 'waha', 'running', 1)],
+    );
+    $collector = app(MonitorCollector::class);
+    $collector->run();
+    $this->travel(1)->minutes();
+    $collector->run();
+
+    expect(MonitorAlert::query()->active()->pluck('key')->all())->toBe(['container:infra-abrasil/waha:restarting']);
+
+    Http::fake(['docker.test/*' => Http::response('', 403), 'leads.example.test/*' => Http::response(leadsPayload()), 'sales.example.test/up' => Http::response('ok')]);
+    $this->travel(1)->minutes();
+    $collector->run();
+    expect(MonitorAlert::query()->active()->pluck('key')->sort()->values()->all())->toBe(['container:infra-abrasil/waha:restarting', 'containers:access']);
+});
+
+test('alerts whose keys contain dots or colons stay open while the condition persists', function () {
+    config(['monitor.tls.domains' => ['vetoros.com.br']]);
+    $this->mock(CertificateProbe::class)->shouldReceive('check')
+        ->andReturn(['domain' => 'vetoros.com.br', 'ok' => true, 'expires_at' => now()->addDays(3)->toIso8601String(), 'days_left' => 3, 'issuer' => "Let's Encrypt", 'error' => null]);
+    Http::fake(['leads.example.test/*' => Http::response(leadsPayload()), 'sales.example.test/up' => Http::response('ok')]);
+
+    $collector = app(MonitorCollector::class);
+    $collector->run();
+    $this->travel(1)->minutes();
+    $collector->certificates(force: true);
+    $collector->run();
+
+    expect(MonitorAlert::query()->count())->toBe(1)
+        ->and(MonitorAlert::query()->sole()->key)->toBe('tls:vetoros.com.br')
+        ->and(MonitorAlert::query()->sole()->resolved_at)->toBeNull();
 });

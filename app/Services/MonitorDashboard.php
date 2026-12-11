@@ -42,6 +42,7 @@ class MonitorDashboard
                 'next' => collect($certificates['items'])->whereNotNull('days_left')->sortBy('days_left')->first(),
                 'failing' => collect($certificates['items'])->filter(fn (array $c): bool => ! $c['ok'])->count(),
             ],
+            'containers' => $this->containerSummary(),
             'thresholds' => config('monitor.thresholds'),
         ];
     }
@@ -92,6 +93,7 @@ class MonitorDashboard
                 'checked_at' => $certificates['checked_at'],
                 'items' => collect($certificates['items'])->sortBy(fn (array $c): int => $c['ok'] ? (int) ($c['days_left'] ?? -1) : -1000)->values()->all(),
             ],
+            'containers' => $this->containers(),
             'thresholds' => config('monitor.thresholds'),
         ];
     }
@@ -218,6 +220,44 @@ class MonitorDashboard
 
         return $sample ? [...$sample->toArray(), 'recorded_at' => $sample->recorded_at->utc()->toIso8601String(),
             'cpu_pct' => $sample->load1 !== null && $sample->cpu_count ? round(100 * $sample->load1 / $sample->cpu_count, 1) : null] : null;
+    }
+
+    /**
+     * Containers da última coleta, com o problema de cada um (o pior primeiro).
+     *
+     * @return array{enabled: bool, ok: bool, error: ?string, checked_at: ?string, items: array<int, array<string, mixed>>}
+     */
+    private function containers(): array
+    {
+        $cached = Cache::get(MonitorCollector::CONTAINERS_KEY);
+        if (! is_array($cached)) {
+            return ['enabled' => filled(config('monitor.containers.docker_url')), 'ok' => false, 'error' => null, 'checked_at' => null, 'items' => []];
+        }
+
+        $rank = ['stopped' => 0, 'unhealthy' => 1, 'starting' => 2, 'ok' => 3];
+        $items = collect((array) $cached['items'])->map(fn (array $item): array => [...$item, 'problem' => match (true) {
+            $item['state'] !== 'running' => 'stopped',
+            $item['health'] === 'unhealthy' => 'unhealthy',
+            $item['health'] === 'starting' => 'starting',
+            default => 'ok',
+        }])->sortBy(fn (array $item): string => $rank[$item['problem']].$item['project'].$item['service'])->values()->all();
+
+        return ['enabled' => true, 'ok' => (bool) $cached['ok'], 'error' => $cached['error'] ?? null, 'checked_at' => $cached['checked_at'] ?? null, 'items' => $items];
+    }
+
+    /** @return array{enabled: bool, ok: bool, total: int, running: int, problems: array<int, array<string, mixed>>} */
+    private function containerSummary(): array
+    {
+        $data = $this->containers();
+        $items = collect($data['items']);
+
+        return [
+            'enabled' => $data['enabled'],
+            'ok' => $data['ok'],
+            'total' => $items->count(),
+            'running' => $items->where('state', 'running')->count(),
+            'problems' => $items->whereIn('problem', ['stopped', 'unhealthy'])->values()->take(5)->all(),
+        ];
     }
 
     /** @return array{checked_at: ?string, items: array<int, array<string, mixed>>} */

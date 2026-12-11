@@ -45,6 +45,18 @@ return [
         'check_every_minutes' => 60,
     ],
 
+    // Containers lidos pelo a1-docker-proxy (só leitura). Vazio = recurso desligado.
+    'containers' => [
+        'docker_url' => env('A1_MONITOR_DOCKER_URL'),
+        'projects' => array_values(array_filter(array_map('trim', explode(',', (string) env('A1_MONITOR_CONTAINER_PROJECTS', 'infra-abrasil'))))),
+        // Serviço sem container rodando por este número de coletas seguidas = alerta (absorve o recreate do deploy).
+        'down_after_checks' => 2,
+        // Reinício automático (restart policy) dentro desta janela = alerta de container instável.
+        'restart_window_minutes' => 15,
+        // Serviço sumido por mais que isto deixa de ser esperado (foi removido de propósito).
+        'forget_after_minutes' => 60,
+    ],
+
     // Fuso dos horários escritos nos textos dos alertas (a interface usa o fuso do navegador).
     'display_timezone' => env('A1_MONITOR_TIMEZONE', 'America/Sao_Paulo'),
 

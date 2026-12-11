@@ -124,4 +124,5 @@ export const categoryLabel: Record<string, string> = {
     whatsapp: 'WhatsApp',
     servidor: 'Servidor',
     certificado: 'Certificado TLS',
+    container: 'Container',
 };
