@@ -125,11 +125,11 @@ test('non internal users cannot open infrastructure or alerts', function () {
     $this->actingAs($user)->get(route('monitor.alerts'))->assertForbidden();
 });
 
-function dockerContainer(string $id, string $service, string $state = 'running', int $restarts = 0, string $health = 'healthy'): array
+function dockerContainer(string $id, string $service, string $state = 'running', int $restarts = 0, string $health = 'healthy', string $started = '2026-12-11T10:00:00Z', ?string $finished = null): array
 {
     return ['Id' => $id.str_repeat('0', 52), 'Names' => ["/infra-abrasil-{$service}-1"], 'Image' => "{$service}:latest", 'State' => $state,
         'Labels' => ['com.docker.compose.project' => 'infra-abrasil', 'com.docker.compose.service' => $service, 'com.docker.compose.oneoff' => 'False'],
-        '_inspect' => ['RestartCount' => $restarts, 'State' => ['Status' => $state, 'Health' => ['Status' => $health], 'OOMKilled' => false, 'ExitCode' => $state === 'running' ? 0 : 137, 'StartedAt' => '2026-12-11T10:00:00Z']]];
+        '_inspect' => ['RestartCount' => $restarts, 'State' => ['Status' => $state, 'Health' => ['Status' => $health], 'OOMKilled' => false, 'ExitCode' => $state === 'running' ? 0 : 137, 'StartedAt' => $started, 'FinishedAt' => $finished ?? '0001-01-01T00:00:00Z']]];
 }
 
 function fakeDocker(array ...$snapshots): void
@@ -183,8 +183,8 @@ test('a container stopped for two collections opens a critical alert that resolv
 test('an automatic restart opens a warning and docker access failures are reported', function () {
     config(['monitor.containers.docker_url' => 'http://docker.test', 'monitor.containers.projects' => ['infra-abrasil']]);
     fakeDocker(
-        [dockerContainer('cccccccccccc', 'waha', 'running', 0)],
-        [dockerContainer('cccccccccccc', 'waha', 'running', 1)],
+        [dockerContainer('cccccccccccc', 'waha', 'running', 0, 'healthy', '2026-12-11T10:00:00Z')],
+        [dockerContainer('cccccccccccc', 'waha', 'running', 1, 'healthy', '2026-12-11T10:03:00Z', '2026-12-11T10:02:00Z')],
     );
     $collector = app(MonitorCollector::class);
     $collector->run();
@@ -192,6 +192,7 @@ test('an automatic restart opens a warning and docker access failures are report
     $collector->run();
 
     expect(MonitorAlert::query()->active()->pluck('key')->all())->toBe(['container:infra-abrasil/waha:restarting']);
+    expect(MonitorAlert::query()->active()->sole()->detail)->toContain('rodou só 2 min');
 
     Http::fake(['docker.test/*' => Http::response('', 403), 'leads.example.test/*' => Http::response(leadsPayload()), 'sales.example.test/up' => Http::response('ok')]);
     $this->travel(1)->minutes();
@@ -214,4 +215,18 @@ test('alerts whose keys contain dots or colons stay open while the condition per
     expect(MonitorAlert::query()->count())->toBe(1)
         ->and(MonitorAlert::query()->sole()->key)->toBe('tls:vetoros.com.br')
         ->and(MonitorAlert::query()->sole()->resolved_at)->toBeNull();
+});
+
+test('a planned worker exit after a long run does not open an alert', function () {
+    config(['monitor.containers.docker_url' => 'http://docker.test', 'monitor.containers.projects' => ['infra-abrasil']]);
+    fakeDocker(
+        [dockerContainer('dddddddddddd', 'vetorflex-worker', 'running', 4, 'healthy', '2026-12-11T09:00:00Z', '2026-12-11T08:59:59Z')],
+        [dockerContainer('dddddddddddd', 'vetorflex-worker', 'running', 5, 'healthy', '2026-12-11T10:00:01Z', '2026-12-11T10:00:00Z')],
+    );
+    $collector = app(MonitorCollector::class);
+    $collector->run();
+    $this->travel(1)->minutes();
+    $collector->run();
+
+    expect(MonitorAlert::query()->count())->toBe(0);
 });

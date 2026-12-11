@@ -50,7 +50,8 @@ class ContainerProbe
                     'restart_count' => (int) ($inspect['RestartCount'] ?? 0),
                     'oom_killed' => (bool) ($state['OOMKilled'] ?? false),
                     'exit_code' => (int) ($state['ExitCode'] ?? 0),
-                    'started_at' => isset($state['StartedAt']) && ! str_starts_with((string) $state['StartedAt'], '0001') ? (string) $state['StartedAt'] : null,
+                    'started_at' => $this->time($state['StartedAt'] ?? null),
+                    'finished_at' => $this->time($state['FinishedAt'] ?? null),
                     'image' => str_contains($image, 'sha256:') ? substr($image, 0, 19) : $image,
                 ];
             }
@@ -61,5 +62,10 @@ class ContainerProbe
         } catch (Throwable $exception) {
             return ['ok' => false, 'error' => 'Sem acesso ao Docker: '.class_basename($exception), 'items' => []];
         }
+    }
+
+    private function time(mixed $value): ?string
+    {
+        return is_string($value) && $value !== '' && ! str_starts_with($value, '0001') ? $value : null;
     }
 }

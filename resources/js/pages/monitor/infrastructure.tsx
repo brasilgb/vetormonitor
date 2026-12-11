@@ -179,8 +179,10 @@ function ContainersSection({ containers }: { containers: Containers }) {
                     </h2>
                     <p className="text-sm text-muted-foreground">
                         Lidos a cada minuto com acesso somente leitura ao
-                        Docker. Parado por 2 coletas seguidas ou reiniciando
-                        sozinho vira alerta.
+                        Docker. Vira alerta: parado por 2 coletas seguidas,
+                        healthcheck falhando ou caindo (saiu com menos de 10 min
+                        no ar). Reinícios planejados, como o worker que renova
+                        de hora em hora, não alertam.
                     </p>
                 </div>
                 {containers.items.length > 0 && (

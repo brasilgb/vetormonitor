@@ -276,14 +276,24 @@ class MonitorCollector
             }
             $state['unhealthy'] = $running->contains('health', 'unhealthy') ? $state['unhealthy'] + 1 : 0;
 
+            // RestartCount sobe a cada reinício pela restart policy, inclusive saídas planejadas
+            // (worker com --max-time). Conta como instável quando a execução anterior foi curta ou
+            // quando houve 3+ reinícios na janela. Container recriado (deploy) muda de ID e zera a conta.
             $restarts = [];
+            $recent = array_values(array_filter((array) ($state['restart_times'] ?? []), fn (string $at): bool => Carbon::parse($at)->gte($now->copy()->subMinutes((int) $config['restart_window_minutes']))));
             foreach ($items as $item) {
                 $before = $state['restarts'][$item['id']] ?? null;
-                if ($before !== null && $item['restart_count'] > $before) {
-                    $state['last_restart_at'] = $now->utc()->toIso8601String();
+                if (is_array($before) && $item['restart_count'] > $before['count']) {
+                    $recent[] = $now->utc()->toIso8601String();
+                    $ranSeconds = $before['started_at'] && $item['finished_at'] ? Carbon::parse($before['started_at'])->diffInSeconds(Carbon::parse($item['finished_at']), false) : null;
+                    if (($ranSeconds !== null && $ranSeconds >= 0 && $ranSeconds < (int) $config['short_run_minutes'] * 60) || count($recent) >= 3) {
+                        $state['last_restart_at'] = $now->utc()->toIso8601String();
+                        $state['last_run_seconds'] = $ranSeconds;
+                    }
                 }
-                $restarts[$item['id']] = $item['restart_count'];
+                $restarts[$item['id']] = ['count' => $item['restart_count'], 'started_at' => $item['started_at']];
             }
+            $state['restart_times'] = $recent;
             $state['restarts'] = $restarts;
             $track[$key] = $state;
 
@@ -298,11 +308,10 @@ class MonitorCollector
             }
 
             if ($state['last_restart_at'] !== null && Carbon::parse($state['last_restart_at'])->gte($now->copy()->subMinutes((int) $config['restart_window_minutes']))) {
-                $total = $items->sum('restart_count');
-                $oom = $items->contains('oom_killed', true);
+                $ran = $state['last_run_seconds'] ?? null;
                 $conditions["container:{$key}:restarting"] = [
-                    'severity' => 'warning', 'category' => 'container', 'title' => "Container {$service} reiniciando sozinho",
-                    'detail' => "{$project}: {$total} reinício(s) automático(s) desde a criação, o último há menos de {$config['restart_window_minutes']} min".($oom ? '; houve encerramento por falta de memória (OOM)' : '').'. Veja os logs do container.',
+                    'severity' => 'warning', 'category' => 'container', 'title' => "Container {$service} caindo e reiniciando",
+                    'detail' => "{$project}: ".($ran !== null ? 'rodou só '.max(1, (int) round($ran / 60)).' min antes de sair; ' : '').count($state['restart_times'])." reinício(s) automático(s) nos últimos {$config['restart_window_minutes']} min. O Docker sobe de novo, mas algo está derrubando o processo: veja os logs do container.",
                     'link' => $link,
                 ];
             }

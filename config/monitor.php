@@ -51,7 +51,9 @@ return [
         'projects' => array_values(array_filter(array_map('trim', explode(',', (string) env('A1_MONITOR_CONTAINER_PROJECTS', 'infra-abrasil'))))),
         // Serviço sem container rodando por este número de coletas seguidas = alerta (absorve o recreate do deploy).
         'down_after_checks' => 2,
-        // Reinício automático (restart policy) dentro desta janela = alerta de container instável.
+        // Reinício automático é alerta só se o container rodou menos que isto antes de sair (queda)
+        // ou se reiniciou 3+ vezes na janela. Saída planejada (queue:work --max-time) não alerta.
+        'short_run_minutes' => 10,
         'restart_window_minutes' => 15,
         // Serviço sumido por mais que isto deixa de ser esperado (foi removido de propósito).
         'forget_after_minutes' => 60,
